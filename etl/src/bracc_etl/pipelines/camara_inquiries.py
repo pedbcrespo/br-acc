@@ -65,23 +65,9 @@ class CamaraInquiriesPipeline(Pipeline):
         driver: Driver,
         data_dir: str = "./data",
         limit: int | None = None,
-        chunk_size: int = 50_000,
         **kwargs: Any,
     ) -> None:
-        super().__init__(driver, data_dir, limit=limit, chunk_size=chunk_size, **kwargs)
-
-        self._raw_inquiries: pd.DataFrame = pd.DataFrame()
-        self._raw_requirements: pd.DataFrame = pd.DataFrame()
-        self._raw_sessions: pd.DataFrame = pd.DataFrame()
-
-        self.inquiries: list[dict[str, Any]] = []
-        self.requirements: list[dict[str, Any]] = []
-        self.sessions: list[dict[str, Any]] = []
-        self.inquiry_requirement_rels: list[dict[str, Any]] = []
-        self.inquiry_session_rels: list[dict[str, Any]] = []
-        self.requirement_author_cpf_rels: list[dict[str, Any]] = []
-        self.requirement_author_name_rels: list[dict[str, Any]] = []
-        self.requirement_company_mentions: list[dict[str, Any]] = []
+        super().__init__(driver, data_dir, limit=limit, **kwargs)
 
         self.run_id = f"{self.name}_{pd.Timestamp.utcnow().strftime('%Y%m%d%H%M%S')}"
 
@@ -89,7 +75,7 @@ class CamaraInquiriesPipeline(Pipeline):
         if not path.exists():
             return pd.DataFrame()
         try:
-            return pd.read_csv(path, dtype=str, keep_default_na=False)
+            return pd.read_csv(path, dtype=str, keep_default_na=False, chunksize=self.chunk_size)
         except pd.errors.EmptyDataError:
             logger.info("[camara_inquiries] empty file (treated as no data): %s", path.name)
             return pd.DataFrame()
@@ -101,38 +87,52 @@ class CamaraInquiriesPipeline(Pipeline):
                 return value
         return ""
 
-    def extract(self) -> None:
+    def extract(self) -> dict[str, pd.DataFrame]:
         src_dir = Path(self.data_dir) / "camara_inquiries"
-        self._raw_inquiries = self._read_csv_optional(src_dir / "inquiries.csv")
-        self._raw_requirements = self._read_csv_optional(src_dir / "requirements.csv")
-        self._raw_sessions = self._read_csv_optional(src_dir / "sessions.csv")
+        raw_inquiries = self._read_csv_optional(src_dir / "inquiries.csv")
+        raw_requirements = self._read_csv_optional(src_dir / "requirements.csv")
+        raw_sessions = self._read_csv_optional(src_dir / "sessions.csv")
 
-        if self._raw_inquiries.empty:
+        if raw_inquiries.empty:
             logger.warning("[camara_inquiries] inquiries.csv not found/empty in %s", src_dir)
             return
 
         if self.limit:
-            self._raw_inquiries = self._raw_inquiries.head(self.limit)
+            raw_inquiries = raw_inquiries.head(self.limit)
 
         logger.info(
             "[camara_inquiries] extracted inquiries=%d requirements=%d sessions=%d",
-            len(self._raw_inquiries),
-            len(self._raw_requirements),
-            len(self._raw_sessions),
+            len(raw_inquiries),
+            len(raw_requirements),
+            len(raw_sessions),
         )
+        return {
+            "raw_inquiries": raw_inquiries,
+            "raw_requirements": raw_requirements,
+            "raw_sessions": raw_sessions,
+        }
 
-    def transform(self) -> None:
-        if self._raw_inquiries.empty:
+    def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, Any]:
+        raw_inquiries = data["raw_inquiries"]
+        raw_requirements = data["raw_requirements"]
+        raw_sessions = data["raw_sessions"]
+
+        if raw_inquiries.empty:
             return
 
-        self._transform_inquiries()
-        self._transform_requirements()
-        self._transform_sessions()
+        inquiries = self._transform_inquiries(raw_inquiries)
+        dict_transformed_requirements = self._transform_requirements(raw_requirements)
+        dict_transformed_sessions = self._transform_sessions(raw_sessions)
 
-    def _transform_inquiries(self) -> None:
+        dict_result = {"inquiries": inquiries}
+        dict_result.update(dict_transformed_requirements or {})
+        dict_result.update(dict_transformed_sessions or {})
+        return dict_result
+
+    def _transform_inquiries(self, raw_inquiries: pd.DataFrame) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
 
-        for _, row in self._raw_inquiries.iterrows():
+        for _, row in raw_inquiries.iterrows():
             inquiry_id = self._get(row, "inquiry_id", "id")
             code = self._get(row, "inquiry_code", "codigo")
             name = self._get(row, "name", "titulo", "nome")
@@ -169,10 +169,10 @@ class CamaraInquiriesPipeline(Pipeline):
                 "extraction_method": extraction_method,
             })
 
-        self.inquiries = deduplicate_rows(rows, ["inquiry_id"])
-
-    def _transform_requirements(self) -> None:
-        if self._raw_requirements.empty:
+        return deduplicate_rows(rows, ["inquiry_id"])
+        
+    def _transform_requirements(self, raw_requirements: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if raw_requirements.empty:
             return
 
         requirements: list[dict[str, Any]] = []
@@ -181,7 +181,7 @@ class CamaraInquiriesPipeline(Pipeline):
         author_name_rels: list[dict[str, Any]] = []
         mentions: list[dict[str, Any]] = []
 
-        for _, row in self._raw_requirements.iterrows():
+        for _, row in raw_requirements.iterrows():
             inquiry_id = self._get(row, "inquiry_id")
             if not inquiry_id:
                 continue
@@ -246,23 +246,25 @@ class CamaraInquiriesPipeline(Pipeline):
                     "run_id": self.run_id,
                 })
 
-        self.requirements = deduplicate_rows(requirements, ["requirement_id"])
-        self.inquiry_requirement_rels = inquiry_rels
-        self.requirement_author_cpf_rels = author_cpf_rels
-        self.requirement_author_name_rels = author_name_rels
-        self.requirement_company_mentions = deduplicate_rows(
-            mentions,
-            ["cnpj", "target_key", "method"],
-        )
+        return {
+            "requirements": deduplicate_rows(requirements, ["requirement_id"]),
+            "inquiry_requirement_rels": inquiry_rels,
+            "requirement_author_cpf_rels": author_cpf_rels,
+            "requirement_author_name_rels": author_name_rels,
+            "requirement_company_mentions": deduplicate_rows(
+                mentions,
+                ["cnpj", "target_key", "method"],
+            )
+        }
 
-    def _transform_sessions(self) -> None:
-        if self._raw_sessions.empty:
+    def _transform_sessions(self, raw_sessions: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if raw_sessions.empty:
             return
 
         sessions: list[dict[str, Any]] = []
         rels: list[dict[str, Any]] = []
 
-        for _, row in self._raw_sessions.iterrows():
+        for _, row in raw_sessions.iterrows():
             inquiry_id = self._get(row, "inquiry_id")
             if not inquiry_id:
                 continue
@@ -288,65 +290,75 @@ class CamaraInquiriesPipeline(Pipeline):
             })
             rels.append({"source_key": inquiry_id, "target_key": session_id})
 
-        self.sessions = deduplicate_rows(sessions, ["session_id"])
-        self.inquiry_session_rels = rels
+        return {
+            "sessions": deduplicate_rows(sessions, ["session_id"]),
+            "inquiry_session_rels": rels,
+        }
 
-    def load(self) -> None:
+    def load(self, data:dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)
+        inquiries = data.get("inquiries", [])
+        requirements = data.get("requirements", [])
+        sessions = data.get("sessions", [])
+        inquiry_requirement_rels = data.get("inquiry_requirement_rels", [])
+        inquiry_session_rels = data.get("inquiry_session_rels", [])
+        requirement_author_cpf_rels = data.get("requirement_author_cpf_rels", [])
+        requirement_author_name_rels = data.get("requirement_author_name_rels", [])
+        requirement_company_mentions = data.get("requirement_company_mentions", [])
 
-        if self.inquiries:
-            loader.load_nodes("Inquiry", self.inquiries, key_field="inquiry_id")
+        if inquiries:
+            loader.load_nodes("Inquiry", inquiries, key_field="inquiry_id")
 
-        if self.requirements:
-            loader.load_nodes("InquiryRequirement", self.requirements, key_field="requirement_id")
+        if requirements:
+            loader.load_nodes("InquiryRequirement", requirements, key_field="requirement_id")
 
-        if self.sessions:
-            loader.load_nodes("InquirySession", self.sessions, key_field="session_id")
+        if sessions:
+            loader.load_nodes("InquirySession", sessions, key_field="session_id")
 
-        if self.inquiry_requirement_rels:
+        if inquiry_requirement_rels:
             loader.load_relationships(
                 rel_type="TEM_REQUERIMENTO",
-                rows=self.inquiry_requirement_rels,
+                rows=inquiry_requirement_rels,
                 source_label="Inquiry",
                 source_key="inquiry_id",
                 target_label="InquiryRequirement",
                 target_key="requirement_id",
             )
 
-        if self.inquiry_session_rels:
+        if inquiry_session_rels:
             loader.load_relationships(
                 rel_type="REALIZOU_SESSAO",
-                rows=self.inquiry_session_rels,
+                rows=inquiry_session_rels,
                 source_label="Inquiry",
                 source_key="inquiry_id",
                 target_label="InquirySession",
                 target_key="session_id",
             )
 
-        if self.requirement_author_cpf_rels:
+        if requirement_author_cpf_rels:
             loader.load_relationships(
                 rel_type="PROPOS_REQUERIMENTO",
-                rows=self.requirement_author_cpf_rels,
+                rows=requirement_author_cpf_rels,
                 source_label="Person",
                 source_key="cpf",
                 target_label="InquiryRequirement",
                 target_key="requirement_id",
             )
 
-        if self.requirement_author_name_rels:
+        if requirement_author_name_rels:
             query = (
                 "UNWIND $rows AS row "
                 "MATCH (p:Person) WHERE p.name = row.person_name "
                 "MATCH (r:InquiryRequirement {requirement_id: row.target_key}) "
                 "MERGE (p)-[:PROPOS_REQUERIMENTO]->(r)"
             )
-            loader.run_query_with_retry(query, self.requirement_author_name_rels)
+            loader.run_query_with_retry(query, requirement_author_name_rels)
 
-        if self.requirement_company_mentions:
+        if requirement_company_mentions:
             companies = deduplicate_rows(
                 [
                     {"cnpj": row["cnpj"], "razao_social": row["cnpj"]}
-                    for row in self.requirement_company_mentions
+                    for row in requirement_company_mentions
                 ],
                 ["cnpj"],
             )
@@ -362,4 +374,4 @@ class CamaraInquiriesPipeline(Pipeline):
                 "m.source_ref = row.source_ref, "
                 "m.run_id = row.run_id"
             )
-            loader.run_query_with_retry(query, self.requirement_company_mentions)
+            loader.run_query_with_retry(query, requirement_company_mentions)

@@ -59,25 +59,17 @@ class CamaraPipeline(Pipeline):
         driver: Driver,
         data_dir: str = "./data",
         limit: int | None = None,
-        chunk_size: int = 50_000,
         **kwargs: Any,
     ) -> None:
-        super().__init__(driver, data_dir, limit=limit, chunk_size=chunk_size, **kwargs)
-        self._raw: pd.DataFrame = pd.DataFrame()
-        self.expenses: list[dict[str, Any]] = []
-        self.deputies: list[dict[str, Any]] = []
-        self.deputies_by_id: list[dict[str, Any]] = []
-        self.suppliers: list[dict[str, Any]] = []
-        self.gastou_rels: list[dict[str, Any]] = []
-        self.gastou_by_deputy_id_rels: list[dict[str, Any]] = []
-        self.forneceu_rels: list[dict[str, Any]] = []
+        super().__init__(driver, data_dir, limit=limit, **kwargs)
+   
 
-    def extract(self) -> None:
+    def extract(self) -> pd.DataFrame:
         camara_dir = Path(self.data_dir) / "camara"
         csv_files = sorted(camara_dir.glob("*.csv"))
         if not csv_files:
             logger.warning("No CSV files found in %s", camara_dir)
-            return
+            return pd.DataFrame()
 
         frames: list[pd.DataFrame] = []
         for f in csv_files:
@@ -87,15 +79,17 @@ class CamaraPipeline(Pipeline):
                 dtype=str,
                 encoding="utf-8-sig",
                 keep_default_na=False,
+                chunksize=self.chunk_size
             )
             frames.append(df)
             logger.info("  Loaded %d rows from %s", len(df), f.name)
 
-        self._raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        logger.info("Total raw rows: %d", len(self._raw))
+        raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        logger.info("Total raw rows: %d", len(raw))
+        return raw
 
-    def transform(self) -> None:
-        if self._raw.empty:
+    def transform(self, data: pd.DataFrame) -> dict[str, Any]:
+        if data.empty:
             return
 
         expenses: list[dict[str, Any]] = []
@@ -107,7 +101,7 @@ class CamaraPipeline(Pipeline):
         forneceu: list[dict[str, Any]] = []
         skipped = 0
 
-        for _, row in self._raw.iterrows():
+        for _, row in data.iterrows():
             deputy_name = normalize_name(str(row.get("txNomeParlamentar", "")))
             deputy_cpf_raw = str(row.get("cpf", "")).strip()
             deputy_id = str(row.get("nuDeputadoId", "")).strip()
@@ -197,29 +191,47 @@ class CamaraPipeline(Pipeline):
                     "target_key": expense_id,
                 })
 
-        self.expenses = deduplicate_rows(expenses, ["expense_id"])
-        self.deputies = list(deputies_map.values())
-        self.deputies_by_id = list(deputies_by_id_map.values())
-        self.suppliers = list(suppliers_map.values())
-        self.gastou_rels = gastou
-        self.gastou_by_deputy_id_rels = gastou_by_deputy_id
-        self.forneceu_rels = forneceu
+        list_expenses = deduplicate_rows(expenses, ["expense_id"])
+        list_deputies = list(deputies_map.values())
+        list_deputies_by_id = list(deputies_by_id_map.values())
+        list_suppliers = list(suppliers_map.values())
+        list_gastou_rels = gastou
+        list_gastou_by_deputy_id_rels = gastou_by_deputy_id
+        list_forneceu_rels = forneceu
 
         if self.limit:
-            self.expenses = self.expenses[: self.limit]
+            list_expenses = list_expenses[: self.limit]
 
         logger.info(
             "Transformed: %d expenses, %d deputies (CPF) + %d (deputy_id), "
             "%d suppliers (skipped %d)",
-            len(self.expenses),
-            len(self.deputies),
-            len(self.deputies_by_id),
-            len(self.suppliers),
+            len(list_expenses),
+            len(list_deputies),
+            len(list_deputies_by_id),
+            len(list_suppliers),
             skipped,
         )
 
-    def load(self) -> None:
-        if not self.expenses:
+        return {
+            "expenses": list_expenses,
+            "deputies": list_deputies,
+            "deputies_by_id": list_deputies_by_id,
+            "suppliers": list_suppliers,
+            "gastou_rels": list_gastou_rels,
+            "gastou_by_deputy_id_rels": list_gastou_by_deputy_id_rels,
+            "forneceu_rels": list_forneceu_rels,
+        }
+
+    def load(self, data) -> None:
+        expenses = data["expenses"]
+        deputies = data["deputies"]
+        deputies_by_id = data["deputies_by_id"]
+        suppliers = data["suppliers"]
+        gastou_rels = data["gastou_rels"]
+        gastou_by_deputy_id_rels = data["gastou_by_deputy_id_rels"]
+        forneceu_rels = data["forneceu_rels"]
+
+        if not expenses:
             logger.warning("No expenses to load")
             return
 
@@ -236,43 +248,43 @@ class CamaraPipeline(Pipeline):
                 "description": e["description"],
                 "source": e["source"],
             }
-            for e in self.expenses
+            for e in expenses
         ]
         count = loader.load_nodes("Expense", expense_nodes, key_field="expense_id")
         logger.info("Loaded %d Expense nodes", count)
 
         # Load/merge Person nodes for deputies (CPF-based)
-        if self.deputies:
-            count = loader.load_nodes("Person", self.deputies, key_field="cpf")
+        if deputies:
+            count = loader.load_nodes("Person", deputies, key_field="cpf")
             logger.info("Merged %d deputy Person nodes (CPF)", count)
 
         # Load/merge Person nodes for deputies without CPF (deputy_id-based)
-        if self.deputies_by_id:
+        if deputies_by_id:
             query = (
                 "UNWIND $rows AS row "
                 "MERGE (p:Person {deputy_id: row.deputy_id}) "
                 "SET p.name = row.name, p.uf = row.uf, p.partido = row.partido"
             )
-            count = loader.run_query(query, self.deputies_by_id)
+            count = loader.run_query(query, deputies_by_id)
             logger.info("Merged %d deputy Person nodes (deputy_id)", count)
 
         # Load/merge Company nodes for CNPJ suppliers
-        company_suppliers = [s for s in self.suppliers if "cnpj" in s]
+        company_suppliers = [s for s in suppliers if "cnpj" in s]
         if company_suppliers:
             count = loader.load_nodes("Company", company_suppliers, key_field="cnpj")
             logger.info("Merged %d supplier Company nodes", count)
 
         # Load/merge Person nodes for CPF suppliers
-        person_suppliers = [s for s in self.suppliers if "cpf" in s]
+        person_suppliers = [s for s in suppliers if "cpf" in s]
         if person_suppliers:
             count = loader.load_nodes("Person", person_suppliers, key_field="cpf")
             logger.info("Merged %d supplier Person nodes", count)
 
         # GASTOU: Person -> Expense (CPF-based)
-        if self.gastou_rels:
+        if gastou_rels:
             count = loader.load_relationships(
                 rel_type="GASTOU",
-                rows=self.gastou_rels,
+                rows=gastou_rels,
                 source_label="Person",
                 source_key="cpf",
                 target_label="Expense",
@@ -281,18 +293,18 @@ class CamaraPipeline(Pipeline):
             logger.info("Created %d GASTOU relationships (CPF)", count)
 
         # GASTOU: Person -> Expense (deputy_id-based, for CPF-less deputies)
-        if self.gastou_by_deputy_id_rels:
+        if gastou_by_deputy_id_rels:
             query = (
                 "UNWIND $rows AS row "
                 "MATCH (p:Person {deputy_id: row.deputy_id}) "
                 "MATCH (e:Expense {expense_id: row.target_key}) "
                 "MERGE (p)-[:GASTOU]->(e)"
             )
-            count = loader.run_query(query, self.gastou_by_deputy_id_rels)
+            count = loader.run_query(query, gastou_by_deputy_id_rels)
             logger.info("Created %d GASTOU relationships (deputy_id)", count)
 
         # FORNECEU: Company/Person -> Expense
-        if self.forneceu_rels:
+        if forneceu_rels:
             query = (
                 "UNWIND $rows AS row "
                 "MATCH (e:Expense {expense_id: row.target_key}) "
@@ -302,5 +314,5 @@ class CamaraPipeline(Pipeline):
                 "WHERE supplier IS NOT NULL "
                 "MERGE (supplier)-[:FORNECEU]->(e)"
             )
-            count = loader.run_query(query, self.forneceu_rels)
+            count = loader.run_query(query, forneceu_rels)
             logger.info("Created %d FORNECEU relationships", count)
