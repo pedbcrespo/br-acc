@@ -33,7 +33,7 @@ NEXTCLOUD_BASE = "https://arquivos.receitafederal.gov.br/s/{token}/download?path
 KNOWN_TOKENS = ["gn672Ad4CF8N6TK", "YggdBLfdninEJX9"]
 
 # Legacy URLs (dadosabertos.rfb.gov.br decommissioned Jan 2026)
-LEGACY_NEW_BASE_PATTERN = "https://dadosabertos.rfb.gov.br/CNPJ/dados_abertos_cnpj/{year_month}/"
+LEGACY_NEW_BASE_PATTERN = "https://arquivos.receitafederal.gov.br/dados/cnpj/dados_abertos_cnpj/{year_month}/"
 LEGACY_BASE_URL = "https://dadosabertos.rfb.gov.br/CNPJ/"
 
 MAIN_TYPES = ["Empresas", "Socios", "Estabelecimentos"]
