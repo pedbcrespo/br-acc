@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,24 +47,117 @@ class UnSanctionsPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_sanction_ids: set[str] = set()
 
     def extract(self) -> list[dict[str, Any]]:
+        """Compatibility extraction for callers requesting every entry."""
+        return [entry for chunk in self.iter_extract() for entry in chunk]
+
+    def _iter_json_entries(self, json_path: Path) -> Iterator[dict[str, Any]]:
+        """Decode a top-level JSON array incrementally, retaining one object."""
+        decoder = json.JSONDecoder()
+        with json_path.open(encoding="utf-8") as source:
+            buffer = ""
+            position = 0
+            first_value = True
+            eof = False
+            while True:
+                if position >= len(buffer) and not eof:
+                    buffer = source.read(64 * 1024)
+                    position = 0
+                    if not buffer:
+                        eof = True
+
+                while position < len(buffer) and buffer[position].isspace():
+                    position += 1
+                if first_value:
+                    if position >= len(buffer):
+                        if eof:
+                            return
+                        continue
+                    if buffer[position] != "[":
+                        raise ValueError(f"Expected a JSON array in {json_path}")
+                    position += 1
+                    first_value = False
+
+                while True:
+                    while position < len(buffer) and (
+                        buffer[position].isspace() or buffer[position] == ","
+                    ):
+                        position += 1
+                    if position < len(buffer) and buffer[position] == "]":
+                        return
+                    try:
+                        entry, end = decoder.raw_decode(buffer, position)
+                    except json.JSONDecodeError:
+                        if eof:
+                            if position >= len(buffer):
+                                return
+                            raise
+                        tail = buffer[position:]
+                        more = source.read(64 * 1024)
+                        if not more:
+                            eof = True
+                        buffer = tail + more
+                        position = 0
+                        continue
+                    position = end
+                    if position > 64 * 1024:
+                        buffer = buffer[position:]
+                        position = 0
+                    if isinstance(entry, dict):
+                        yield entry
+                    break
+
+    def iter_extract(self) -> Iterator[list[dict[str, Any]]]:
+        """Yield UN list entries in bounded batches from the JSON array."""
+        self._seen_sanction_ids.clear()
         un_dir = Path(self.data_dir) / "un_sanctions"
         json_path = un_dir / "un_sanctions.json"
-        raw: list[dict[str, Any]] = []
         if not json_path.exists():
             logger.warning("[un_sanctions] un_sanctions.json not found at %s", json_path)
             return
 
         logger.info("[un_sanctions] Reading %s", json_path)
-        with open(json_path, encoding="utf-8") as f:
-            raw = json.load(f)
+        remaining = self.limit if self.limit else None
+        total = 0
+        batch: list[dict[str, Any]] = []
+        for entry in self._iter_json_entries(json_path):
+            if remaining is not None:
+                if remaining <= 0:
+                    break
+                remaining -= 1
+            batch.append(entry)
+            if len(batch) >= self.chunk_size:
+                total += len(batch)
+                yield batch
+                batch = []
+        if batch:
+            total += len(batch)
+            yield batch
+        logger.info("[un_sanctions] Extracted %d entries", total)
 
-        if self.limit:
-            raw = raw[: self.limit]
-
-        logger.info("[un_sanctions] Extracted %d entries", len(raw))
-        return raw
+    def transform_chunk(
+        self, data: list[dict[str, Any]]
+    ) -> dict[str, list[dict[str, Any]]]:
+        result = self.transform(data)
+        new_ids = {
+            sanction["sanction_id"]
+            for sanction in result["sanctions"]
+            if sanction["sanction_id"] not in self._seen_sanction_ids
+        }
+        self._seen_sanction_ids.update(new_ids)
+        result["sanctions"] = [
+            sanction for sanction in result["sanctions"]
+            if sanction["sanction_id"] in new_ids
+        ]
+        result["person_rels"] = [
+            rel for rel in result["person_rels"] if rel["source_key"] in new_ids
+        ]
+        result["company_rels"] = [
+            rel for rel in result["company_rels"] if rel["source_key"] in new_ids
+        ]
+        return result
 
     def transform(self, data: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         sanctions: list[dict[str, Any]] = []

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -53,47 +54,88 @@ class TseBensPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_asset_ids: set[str] = set()
 
     def extract(self) -> pd.DataFrame:
-        raw: pd.DataFrame = pd.DataFrame()
+        """Compatibility extraction for callers requesting the complete CSV."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Read declared assets from CSV in bounded chunks."""
+        self._seen_asset_ids.clear()
         bens_dir = Path(self.data_dir) / "tse_bens"
         csv_path = bens_dir / "bens.csv"
         if not csv_path.exists():
             msg = f"Data file not found: {csv_path}"
             raise FileNotFoundError(msg)
 
-        raw = pd.read_csv(
+        columns = {
+            "cpf", "nome_candidato", "ano", "tipo_bem", "descricao_bem",
+            "valor_bem", "sigla_uf", "sigla_partido",
+        }
+        remaining = self.limit if self.limit else None
+        total = 0
+        for chunk in pd.read_csv(
             csv_path,
             dtype=str,
             keep_default_na=False,
             chunksize=self.chunk_size,
-        )
-        if self.limit:
-            raw = raw.head(self.limit)
-        logger.info("[tse_bens] Extracted %d rows", len(raw))
-        return raw
+            usecols=lambda column: column in columns,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                total += len(chunk)
+                yield chunk
+        logger.info("[tse_bens] Extracted %d rows", total)
+
+    def transform_chunk(
+        self, raw: pd.DataFrame
+    ) -> dict[str, list[dict[str, Any]]]:
+        result = self.transform(raw)
+        new_assets = [
+            asset for asset in result["assets"]
+            if asset["asset_id"] not in self._seen_asset_ids
+        ]
+        new_ids = {asset["asset_id"] for asset in new_assets}
+        self._seen_asset_ids.update(new_ids)
+        result["assets"] = new_assets
+        result["person_rels"] = [
+            rel for rel in result["person_rels"] if rel["target_key"] in new_ids
+        ]
+        return result
 
     def transform(self, raw: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         assets: list[dict[str, Any]] = []
         person_rels: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
+        indexes = {name: idx for idx, name in enumerate(raw.columns)}
 
-        for _idx, row in raw.iterrows():
-            cpf_raw = str(row.get("cpf", ""))
+        def value(row: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(row[index]) if index is not None else ""
+
+        for row in raw.itertuples(index=False, name=None):
+            cpf_raw = value(row, "cpf")
             digits = strip_document(cpf_raw)
 
             if len(digits) != 11:
                 continue
 
             cpf_formatted = format_cpf(cpf_raw)
-            nome = normalize_name(str(row.get("nome_candidato", "")))
-            year = str(row.get("ano", "")).strip()
-            asset_type = str(row.get("tipo_bem", "")).strip()
-            description = str(row.get("descricao_bem", "")).strip()
-            value_raw = str(row.get("valor_bem", ""))
+            nome = normalize_name(value(row, "nome_candidato"))
+            year = value(row, "ano").strip()
+            asset_type = value(row, "tipo_bem").strip()
+            description = value(row, "descricao_bem").strip()
+            value_raw = value(row, "valor_bem")
             value = _parse_value(value_raw)
-            uf = str(row.get("sigla_uf", "")).strip()
-            partido = str(row.get("sigla_partido", "")).strip()
+            uf = value(row, "sigla_uf").strip()
+            partido = value(row, "sigla_partido").strip()
 
             asset_id = _make_asset_id(digits, year, asset_type, value_raw.strip(), description)
 
@@ -116,15 +158,15 @@ class TseBensPipeline(Pipeline):
                 "person_name": nome,
             })
 
-        dict_result["assets"] = deduplicate_rows(assets, ["asset_id"])
-        dict_result["person_rels"] = person_rels
+        assets = deduplicate_rows(assets, ["asset_id"])
+        person_rels = deduplicate_rows(person_rels, ["source_key", "target_key"])
 
         logger.info(
             "[tse_bens] Transformed: %d assets, %d person rels",
-            len(dict_result["assets"]),
-            len(dict_result["person_rels"]),
+            len(assets),
+            len(person_rels),
         )
-        return dict_result  
+        return {"assets": assets, "person_rels": person_rels}
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)
@@ -142,6 +184,7 @@ class TseBensPipeline(Pipeline):
                 unique_persons.append({"cpf": cpf, "name": rel["person_name"]})
         if unique_persons:
             loader.load_nodes("Person", unique_persons, key_field="cpf")
+            del unique_persons
 
         if data["person_rels"]:
             query = (

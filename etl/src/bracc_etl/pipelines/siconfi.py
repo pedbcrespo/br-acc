@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -42,33 +43,67 @@ class SiconfiPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> list[dict[str, Any]]:
+    def iter_extract(self) -> Iterator[list[dict[str, Any]]]:
+        """Yield SICONFI records in bounded batches, keeping CSVs off the heap."""
         siconfi_dir = Path(self.data_dir) / "siconfi"
-        all_records: list[dict[str, Any]] = []
+        remaining = self.limit if self.limit else None
+        rows_yielded = 0
+        columns = {
+            "cod_ibge", "instituicao", "ente", "exercicio", "conta",
+            "coluna", "valor", "cnpj",
+        }
 
         # Read CSV files produced by download_siconfi.py
         csv_files = sorted(siconfi_dir.glob("dca_*.csv"))
         for csv_file in csv_files:
-            df = pd.read_csv(csv_file, dtype=str, keep_default_na=False)
-            all_records.extend(df.to_dict("records"))  # type: ignore[arg-type]
-            logger.info("  Loaded %d records from %s", len(df), csv_file.name)
+            file_rows = 0
+            for frame in pd.read_csv(
+                csv_file,
+                dtype=str,
+                keep_default_na=False,
+                chunksize=self.chunk_size,
+                usecols=lambda column: column in columns,
+            ):
+                records = frame.to_dict("records")
+                del frame
+                file_rows += len(records)
+                if remaining is not None:
+                    records = records[:remaining]
+                    remaining -= len(records)
+                if records:
+                    rows_yielded += len(records)
+                    yield records
+                if remaining == 0:
+                    logger.info("  Read %d records from %s", file_rows, csv_file.name)
+                    logger.info("Extracted %d SICONFI records", rows_yielded)
+                    return
+            logger.info("  Read %d records from %s", file_rows, csv_file.name)
 
         # Fallback: also try JSON if present (original API format)
         for json_file in sorted(siconfi_dir.glob("*.json")):
             with open(json_file, encoding="utf-8") as f:
                 data = json.load(f)
                 items = data if isinstance(data, list) else data.get("items", [])
-                all_records.extend(items)
+                for start in range(0, len(items), self.chunk_size):
+                    records = items[start : start + self.chunk_size]
+                    if remaining is not None:
+                        records = records[:remaining]
+                        remaining -= len(records)
+                    if records:
+                        rows_yielded += len(records)
+                        yield records
+                    if remaining == 0:
+                        logger.info("Extracted %d SICONFI records", rows_yielded)
+                        return
+        logger.info("Extracted %d SICONFI records", rows_yielded)
 
-        if self.limit:
-            all_records = all_records[: self.limit]
-        logger.info("Extracted %d SICONFI records", len(all_records))
-        return all_records
+    def extract(self) -> list[dict[str, Any]]:
+        """Compatibility method for callers that need all extracted records."""
+        return [row for chunk in self.iter_extract() for row in chunk]
 
     def transform(self, data: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         finances: list[dict[str, Any]] = []
         municipality_rels: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
         for row in data:
             cod_ibge = str(row.get("cod_ibge", "")).strip()
             if not cod_ibge:
@@ -117,16 +152,18 @@ class SiconfiPipeline(Pipeline):
                     "municipality": ente,
                 })
 
-        dict_result["finances"] = deduplicate_rows(finances, ["finance_id"])
-        dict_result["municipality_rels"] = municipality_rels
+        finances = deduplicate_rows(finances, ["finance_id"])
+        municipality_rels = deduplicate_rows(
+            municipality_rels, ["cnpj", "finance_id"]
+        )
 
         logger.info(
             "Transformed %d finance records, %d municipality links",
-            len(dict_result["finances"]),
-            len(dict_result["municipality_rels"]),
+            len(finances),
+            len(municipality_rels),
         )
 
-        return dict_result
+        return {"finances": finances, "municipality_rels": municipality_rels}
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)
@@ -144,6 +181,7 @@ class SiconfiPipeline(Pipeline):
                 ["cnpj"],
             )
             loader.load_nodes("Company", muni_nodes, key_field="cnpj")
+            del muni_nodes
 
             query = (
                 "UNWIND $rows AS row "

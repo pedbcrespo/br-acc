@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -45,7 +46,9 @@ class TcuPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def _read_csv(self, path: Path) -> pd.DataFrame:
+    def _read_csv(
+        self, path: Path, usecols: set[str] | None = None
+    ) -> Any:
         return pd.read_csv(
             path,
             dtype=str,
@@ -54,33 +57,64 @@ class TcuPipeline(Pipeline):
             keep_default_na=False,
             quotechar='"',
             chunksize=self.chunk_size,
+            usecols=(lambda column: column in usecols) if usecols else None,
         )
+
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Yield each TCU source independently in bounded CSV chunks."""
+        tcu_dir = Path(self.data_dir) / "tcu"
+        common = {
+            "NOME", "PROCESSO", "DELIBERACAO", "DATA TRANSITO JULGADO", "UF", "MUNICIPIO",
+        }
+        sources = (
+            (
+                "raw_inabilitados", "inabilitados-funcao-publica.csv",
+                common | {"CPF", "DATA FINAL", "DATA ACORDAO"},
+            ),
+            (
+                "raw_inidoneos", "licitantes-inidoneos.csv",
+                common | {"CPF_CNPJ", "DATA FINAL", "DATA ACORDAO"},
+            ),
+            (
+                "raw_irregulares", "resp-contas-julgadas-irregulares.csv",
+                common | {"CPF_CNPJ"},
+            ),
+            (
+                "raw_irregulares_eleitorais",
+                "resp-contas-julgadas-irreg-implicacao-eleitoral.csv",
+                common | {"CPF", "DATA FINAL", "CARGO/FUNCAO"},
+            ),
+        )
+        for key, filename, columns in sources:
+            path = tcu_dir / filename
+            if not path.exists():
+                logger.warning("[tcu] Source file not found: %s", path)
+                continue
+            remaining = self.limit if self.limit else None
+            for chunk in self._read_csv(path, columns):
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield key, chunk
 
     def extract(self) -> dict[str, pd.DataFrame]:
-        tcu_dir = Path(self.data_dir) / "tcu"
-        dict_result: dict[str, pd.DataFrame] = {}
-        dict_result["raw_inabilitados"] = self._read_csv(
-            tcu_dir / "inabilitados-funcao-publica.csv")
-        dict_result["raw_inidoneos"] = self._read_csv(
-            tcu_dir / "licitantes-inidoneos.csv"
-        )
-        dict_result["raw_irregulares"] = self._read_csv(
-            tcu_dir / "resp-contas-julgadas-irregulares.csv"
-        )
-        dict_result["raw_irregulares_eleitorais"] = self._read_csv(
-            tcu_dir / "resp-contas-julgadas-irreg-implicacao-eleitoral.csv"
-        )
+        """Compatibility extraction for callers needing full source frames."""
+        collected: dict[str, list[pd.DataFrame]] = {}
+        for key, chunk in self.iter_extract():
+            collected.setdefault(key, []).append(chunk)
+        return {
+            key: pd.concat(chunks, ignore_index=False)
+            for key, chunks in collected.items()
+        }
 
-        logger.info(
-            "[tcu] Extracted: %d inabilitados, %d inidoneos, "
-            "%d irregulares, %d irregulares eleitorais",
-            len(dict_result["raw_inabilitados"]),
-            len(dict_result["raw_inidoneos"]),
-            len(dict_result["raw_irregulares"]),
-            len(dict_result["raw_irregulares_eleitorais"]),
-        )
-
-        return dict_result
+    def transform_chunk(
+        self, data: tuple[str, pd.DataFrame]
+    ) -> dict[str, list[dict[str, Any]]]:
+        key, frame = data
+        return self.transform({key: frame})
 
     def _process_inabilitados(self, raw_inabilitados: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         """Persons barred from public office (CPF-only)."""
@@ -311,6 +345,7 @@ class TcuPipeline(Pipeline):
             )
             loader.load_nodes("Person", person_nodes, key_field="cpf")
             logger.info("[tcu] Merged %d Person nodes", len(person_nodes))
+            del person_nodes
 
             person_rels = [
                 {"source_key": p["cpf"], "target_key": p["sanction_id"]}
@@ -324,6 +359,7 @@ class TcuPipeline(Pipeline):
             )
             loader.run_query(query_person, person_rels)
             logger.info("[tcu] Created %d Person-SANCIONADA->Sanction rels", len(person_rels))
+            del person_rels
 
         # Merge Company nodes and create relationships
         if data["sanctioned_companies"]:
@@ -336,6 +372,7 @@ class TcuPipeline(Pipeline):
             )
             loader.load_nodes("Company", company_nodes, key_field="cnpj")
             logger.info("[tcu] Merged %d Company nodes", len(company_nodes))
+            del company_nodes
 
             company_rels = [
                 {"source_key": c["cnpj"], "target_key": c["sanction_id"]}
@@ -349,3 +386,4 @@ class TcuPipeline(Pipeline):
             )
             loader.run_query(query_company, company_rels)
             logger.info("[tcu] Created %d Company-SANCIONADA->Sanction rels", len(company_rels))
+            del company_rels

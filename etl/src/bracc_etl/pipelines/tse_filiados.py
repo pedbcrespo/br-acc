@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -52,9 +53,18 @@ class TseFiliadosPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_membership_ids: set[str] = set()
 
     def extract(self) -> pd.DataFrame:
-        raw: pd.DataFrame = pd.DataFrame()
+        """Compatibility extraction for callers requesting the complete CSV."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield party membership rows in bounded chunks."""
+        self._seen_membership_ids.clear()
         filiados_dir = Path(self.data_dir) / "tse_filiados"
         csv_path = filiados_dir / "filiados.csv"
 
@@ -62,25 +72,59 @@ class TseFiliadosPipeline(Pipeline):
             logger.warning("[tse_filiados] filiados.csv not found at %s", csv_path)
             return
 
-        raw = pd.read_csv(
+        columns = {
+            "nome", "sigla_partido", "sigla_uf", "data_filiacao",
+            "situacao_registro", "id_municipio_tse", "data_nascimento",
+        }
+        remaining = self.limit if self.limit else None
+        total = 0
+        for chunk in pd.read_csv(
             csv_path,
             dtype=str,
             keep_default_na=False,
             chunksize=self.chunk_size,
-        )
-        if self.limit:
-            raw =   raw.head(self.limit)
+            usecols=lambda column: column in columns,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                total += len(chunk)
+                yield chunk
+        logger.info("[tse_filiados] Extracted %d raw rows", total)
 
-        logger.info("[tse_filiados] Extracted %d raw rows", len(raw))
-        return raw
+    def transform_chunk(
+        self, data: pd.DataFrame
+    ) -> dict[str, list[dict[str, Any]]]:
+        result = self.transform(data)
+        new_ids = {
+            membership["membership_id"]
+            for membership in result["memberships"]
+            if membership["membership_id"] not in self._seen_membership_ids
+        }
+        self._seen_membership_ids.update(new_ids)
+        result["memberships"] = [
+            membership for membership in result["memberships"]
+            if membership["membership_id"] in new_ids
+        ]
+        result["person_rels"] = [
+            rel for rel in result["person_rels"] if rel["target_key"] in new_ids
+        ]
+        return result
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         memberships: list[dict[str, Any]] = []
         person_rels: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
 
-        for _idx, row in data.iterrows():
-            nome_raw = str(row.get("nome", "")).strip()
+        def value(row: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(row[index]) if index is not None else ""
+
+        for row in data.itertuples(index=False, name=None):
+            nome_raw = value(row, "nome").strip()
             if not nome_raw:
                 continue
 
@@ -88,15 +132,15 @@ class TseFiliadosPipeline(Pipeline):
             if not nome:
                 continue
 
-            party = str(row.get("sigla_partido", "")).strip().upper()
+            party = value(row, "sigla_partido").strip().upper()
             if not party:
                 continue
 
-            uf = str(row.get("sigla_uf", "")).strip().upper()
-            affiliation_date = parse_date(str(row.get("data_filiacao", "")))
-            status = str(row.get("situacao_registro", "")).strip()
-            municipality_id = str(row.get("id_municipio_tse", "")).strip()
-            birth_date = parse_date(str(row.get("data_nascimento", "")))
+            uf = value(row, "sigla_uf").strip().upper()
+            affiliation_date = parse_date(value(row, "data_filiacao"))
+            status = value(row, "situacao_registro").strip()
+            municipality_id = value(row, "id_municipio_tse").strip()
+            birth_date = parse_date(value(row, "data_nascimento"))
 
             mid = _membership_id(nome, party, uf, affiliation_date)
 
@@ -125,7 +169,9 @@ class TseFiliadosPipeline(Pipeline):
 
         dict_result = {
             "memberships": deduplicate_rows(memberships, ["membership_id"]),
-            "person_rels": person_rels,
+            "person_rels": deduplicate_rows(
+                person_rels, ["source_name", "source_uf", "target_key"]
+            ),
         }
 
         logger.info(
@@ -188,6 +234,7 @@ class TseFiliadosPipeline(Pipeline):
             )
             loaded = loader.run_query_with_retry(query, tier_high)
             logger.info("[tse_filiados] High-confidence FILIADO_A: %d", loaded)
+            del tier_high
 
         # Tier 2 (medium): name + UF + municipality
         if tier_medium:
@@ -206,6 +253,7 @@ class TseFiliadosPipeline(Pipeline):
             )
             loaded = loader.run_query_with_retry(query, tier_medium)
             logger.info("[tse_filiados] Medium-confidence FILIADO_A: %d", loaded)
+            del tier_medium
 
         # Tier 3 (low): name + UF only — runs ALL rels as fallback
         # WHERE NOT (p)-[:FILIADO_A]->(m) skips rows already matched above

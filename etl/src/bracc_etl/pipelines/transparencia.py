@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -83,41 +84,92 @@ class TransparenciaPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_ids: dict[str, set[str]] = {
+            "contracts": set(), "offices": set(), "amendments": set(),
+        }
 
-    def extract(self) -> dict[str, pd.DataFrame]:
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Yield contracts, employees, and amendments in bounded CSV chunks."""
+        self._seen_ids = {"contracts": set(), "offices": set(), "amendments": set()}
         src_dir = Path(self.data_dir) / "transparencia"
-        dict_result: dict[str, pd.DataFrame] = {}
         if not src_dir.exists():
             logger.warning("[%s] Data directory not found: %s", self.name, src_dir)
-            return {}
-        contratos_path = src_dir / "contratos.csv"
-        servidores_path = src_dir / "servidores.csv"
-        emendas_path = src_dir / "emendas.csv"
-        if not contratos_path.exists():
-            logger.warning("[%s] contratos.csv not found in %s", self.name, src_dir)
-        else:
-            dict_result["raw_contratos"] = pd.read_csv(
-                contratos_path, dtype=str, keep_default_na=False, encoding="utf-8",
-            )
-        if not servidores_path.exists():
-            logger.warning("[%s] servidores.csv not found in %s", self.name, src_dir)
-        else:
-            dict_result["raw_servidores"] = pd.read_csv(
-                servidores_path, dtype=str, keep_default_na=False, encoding="utf-8",
-            )
-        if not emendas_path.exists():
-            logger.warning("[%s] emendas.csv not found in %s", self.name, src_dir)
-        else:
-            dict_result["raw_emendas"] = pd.read_csv(
-                emendas_path, dtype=str, keep_default_na=False, encoding="utf-8",
-            )
+            return
+        sources = (
+            ("raw_contratos", "contratos.csv", {
+                "cnpj_contratada", "data_inicio", "objeto", "valor",
+                "orgao_contratante", "razao_social",
+            }),
+            ("raw_servidores", "servidores.csv", {
+                "cpf", "nome", "orgao", "remuneracao",
+            }),
+            ("raw_emendas", "emendas.csv", {
+                "codigo_autor", "nome_autor", "objeto", "valor",
+            }),
+        )
+        for key, filename, columns in sources:
+            path = src_dir / filename
+            if not path.exists():
+                logger.warning("[%s] %s not found in %s", self.name, filename, src_dir)
+                continue
+            remaining = self.limit if self.limit else None
+            for chunk in pd.read_csv(
+                path,
+                dtype=str,
+                keep_default_na=False,
+                encoding="utf-8",
+                chunksize=self.chunk_size,
+                usecols=lambda column: column in columns,
+            ):
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield key, chunk
 
-        return dict_result
+    def extract(self) -> dict[str, pd.DataFrame]:
+        """Compatibility extraction for callers needing full DataFrames."""
+        collected: dict[str, list[pd.DataFrame]] = {}
+        for key, chunk in self.iter_extract():
+            collected.setdefault(key, []).append(chunk)
+        return {
+            key: pd.concat(chunks, ignore_index=True)
+            for key, chunks in collected.items()
+        }
+
+    def transform_chunk(
+        self, data: tuple[str, pd.DataFrame]
+    ) -> dict[str, list[dict[str, Any]]]:
+        key, frame = data
+        empty = pd.DataFrame()
+        raw = {
+            "raw_contratos": empty,
+            "raw_servidores": empty,
+            "raw_emendas": empty,
+        }
+        raw[key] = frame
+        transformed = self.transform(raw)
+        keys = {
+            "contracts": "contract_id",
+            "offices": "office_id",
+            "amendments": "amendment_id",
+        }
+        for category, id_field in keys.items():
+            rows = transformed.get(category, [])
+            new_rows = [
+                row for row in rows
+                if row[id_field] not in self._seen_ids[category]
+            ]
+            self._seen_ids[category].update(row[id_field] for row in new_rows)
+            transformed[category] = new_rows
+        return transformed
 
     def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
-        raw_contratos = data.get("raw_contratos")
-        raw_servidores = data.get("raw_servidores")
-        raw_emendas = data.get("raw_emendas")
+        raw_contratos = data.get("raw_contratos", pd.DataFrame())
+        raw_servidores = data.get("raw_servidores", pd.DataFrame())
+        raw_emendas = data.get("raw_emendas", pd.DataFrame())
         dict_result: dict[str, list[dict[str, Any]]] = {}
         contracts: list[dict[str, Any]] = []
 
@@ -188,26 +240,25 @@ class TransparenciaPipeline(Pipeline):
         loader = Neo4jBatchLoader(self.driver)
 
         if data["contracts"]:
-            loader.load_nodes(
-                "Contract",
-                [
-                    {
-                        "contract_id": c["contract_id"],
-                        "object": c["object"],
-                        "value": c["value"],
-                        "contracting_org": c["contracting_org"],
-                        "date": c["date"],
-                    }
-                    for c in data["contracts"]
-                ],
-                key_field="contract_id",
-            )
+            contract_nodes = [
+                {
+                    "contract_id": c["contract_id"],
+                    "object": c["object"],
+                    "value": c["value"],
+                    "contracting_org": c["contracting_org"],
+                    "date": c["date"],
+                }
+                for c in data["contracts"]
+            ]
+            loader.load_nodes("Contract", contract_nodes, key_field="contract_id")
+            del contract_nodes
             # Ensure Company nodes exist for contracted companies
             companies = deduplicate_rows(
                 [{"cnpj": c["cnpj"], "razao_social": c["razao_social"]} for c in data["contracts"]],
                 ["cnpj"],
             )
             loader.load_nodes("Company", companies, key_field="cnpj")
+            del companies
 
             # VENCEU: Company -> Contract
             loader.load_relationships(
@@ -252,6 +303,7 @@ class TransparenciaPipeline(Pipeline):
                 "p.source = 'portal_transparencia'"
             )
             loader.run_query(person_query, persons)
+            del persons
 
             # RECEBEU_SALARIO: Person -> PublicOffice
             rel_query = (

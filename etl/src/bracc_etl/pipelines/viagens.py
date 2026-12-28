@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -106,61 +107,105 @@ class ViagensPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_travel_ids: set[str] = set()
 
     def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting the complete data."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield normalized travel records from each CSV in bounded chunks."""
+        self._seen_travel_ids.clear()
         viagens_dir = Path(self.data_dir) / "viagens"
         csv_files = sorted(viagens_dir.glob("*.csv"))
-        raw: pd.DataFrame = pd.DataFrame()
         if not csv_files:
             msg = f"No CSV files found in {viagens_dir}"
             raise FileNotFoundError(msg)
 
-        frames: list[pd.DataFrame] = []
+        accepted_columns = set(_COLUMN_ALIASES) | set(_COLUMN_ALIASES.values())
+        remaining = self.limit if self.limit else None
+        total = 0
         for csv_path in csv_files:
             try:
-                df = pd.read_csv(
+                file_total = 0
+                for chunk in pd.read_csv(
                     csv_path,
                     dtype=str,
                     delimiter=";",
                     encoding="latin-1",
                     keep_default_na=False,
-                    chunksize=self.chunk_size
-                )
-                df = _normalize_columns(df)
-                frames.append(df)
-                logger.info("[viagens] Read %d rows from %s", len(df), csv_path.name)
+                    chunksize=self.chunk_size,
+                    usecols=lambda column: (
+                        column.strip().upper() in _COLUMN_ALIASES
+                        or column.strip() in accepted_columns
+                    ),
+                ):
+                    if remaining is not None:
+                        if remaining <= 0:
+                            return
+                        chunk = chunk.head(remaining)
+                        remaining -= len(chunk)
+                    if not chunk.empty:
+                        file_total += len(chunk)
+                        total += len(chunk)
+                        yield _normalize_columns(chunk)
+                logger.info("[viagens] Read %d rows from %s", file_total, csv_path.name)
+                if remaining == 0:
+                    break
             except Exception:
                 logger.warning("[viagens] Failed to read %s", csv_path.name)
+        logger.info("[viagens] Extracted %d total rows", total)
 
-        if frames:
-            raw = pd.concat(frames, ignore_index=True)
-        logger.info("[viagens] Extracted %d total rows", len(raw))
-        return raw
+    def transform_chunk(
+        self, data: pd.DataFrame
+    ) -> dict[str, list[dict[str, Any]]]:
+        result = self.transform(data)
+        new_ids = {
+            travel["travel_id"]
+            for travel in result["travels"]
+            if travel["travel_id"] not in self._seen_travel_ids
+        }
+        self._seen_travel_ids.update(new_ids)
+        result["travels"] = [
+            travel for travel in result["travels"] if travel["travel_id"] in new_ids
+        ]
+        result["person_rels"] = [
+            rel for rel in result["person_rels"] if rel["target_key"] in new_ids
+        ]
+        return result
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         travels: list[dict[str, Any]] = []
         person_rels: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
-        for _, row in data.iterrows():
-            cpf_raw = str(row.get("cpf", "")).strip()
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
+
+        def value(row: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(row[index]) if index is not None else ""
+
+        for row in data.itertuples(index=False, name=None):
+            cpf_raw = value(row, "cpf").strip()
             digits = strip_document(cpf_raw)
 
-            nome = normalize_name(str(row.get("nome", "")))
+            nome = normalize_name(value(row, "nome"))
             if not nome:
                 continue
 
             # Use full CPF when available, otherwise keep masked format
             cpf_formatted = format_cpf(cpf_raw) if len(digits) == 11 else cpf_raw
 
-            agency = str(row.get("nome_orgao", "")).strip()
-            destination = str(row.get("destinos", "")).strip()
-            start_date = parse_date(str(row.get("data_inicio", "")))
-            end_date = parse_date(str(row.get("data_fim", "")))
-            justification = str(row.get("motivo", "")).strip()
+            agency = value(row, "nome_orgao").strip()
+            destination = value(row, "destinos").strip()
+            start_date = parse_date(value(row, "data_inicio"))
+            end_date = parse_date(value(row, "data_fim"))
+            justification = value(row, "motivo").strip()
 
-            valor_diarias = _parse_money(str(row.get("valor_diarias", "")))
-            valor_passagens = _parse_money(str(row.get("valor_passagens", "")))
-            valor_outros = _parse_money(str(row.get("valor_outros", "")))
+            valor_diarias = _parse_money(value(row, "valor_diarias"))
+            valor_passagens = _parse_money(value(row, "valor_passagens"))
+            valor_outros = _parse_money(value(row, "valor_outros"))
             amount = round(valor_diarias + valor_passagens + valor_outros, 2)
 
             travel_id = _make_travel_id(cpf_formatted, destination, start_date, amount)
@@ -186,18 +231,14 @@ class ViagensPipeline(Pipeline):
                     "person_name": nome,
                 })
 
-            if self.limit and len(travels) >= self.limit:
-                break
-        dict_result = {
-            "travels": deduplicate_rows(travels, ["travel_id"]),
-            "person_rels": person_rels,
-        }
+        travels = deduplicate_rows(travels, ["travel_id"])
+        person_rels = deduplicate_rows(person_rels, ["source_key", "target_key"])
         logger.info(
             "[viagens] Transformed %d travel records, %d person links",
-            len(dict_result["travels"]),
-            len(dict_result["person_rels"]),
+            len(travels),
+            len(person_rels),
         )
-        return dict_result
+        return {"travels": travels, "person_rels": person_rels}
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)

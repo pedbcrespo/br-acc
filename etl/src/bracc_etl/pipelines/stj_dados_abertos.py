@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,31 +47,56 @@ class StjPipeline(Pipeline):
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
     def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers that need the full DataFrame."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield decision records from the CSV in bounded chunks."""
         src_dir = Path(self.data_dir) / "stj_dados_abertos"
         csv_path = src_dir / "decisoes.csv"
-        raw: pd.DataFrame = pd.DataFrame()
         if not csv_path.exists():
             msg = f"STJ CSV not found: {csv_path}"
             raise FileNotFoundError(msg)
 
-        raw = pd.read_csv(csv_path, dtype=str, keep_default_na=False, chunksize=self.chunk_size)
-        logger.info(
-            "[stj] Extracted %d case records", len(raw),
-        )
-        return raw
+        columns = {
+            "classe", "numero", "ano", "relator", "tipo_decisao",
+            "data_decisao", "assunto", "uf_origem",
+        }
+        remaining = self.limit if self.limit else None
+        total = 0
+        for chunk in pd.read_csv(
+            csv_path,
+            dtype=str,
+            keep_default_na=False,
+            chunksize=self.chunk_size,
+            usecols=lambda column: column in columns,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                total += len(chunk)
+                yield chunk
+        logger.info("[stj] Extracted %d case records", total)
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         cases: list[dict[str, Any]] = []
         rapporteur_rels: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
-        for row in data.itertuples(index=False):
-            case_class = str(
-                getattr(row, "classe", "")
-            ).strip()
-            case_number = str(
-                getattr(row, "numero", "")
-            ).strip()
-            year = str(getattr(row, "ano", "")).strip()
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
+
+        def value(row: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(row[index]).strip() if index is not None else ""
+
+        for row in data.itertuples(index=False, name=None):
+            case_class = value(row, "classe")
+            case_number = value(row, "numero")
+            year = value(row, "ano")
 
             if not case_class or not case_number:
                 continue
@@ -78,21 +104,11 @@ class StjPipeline(Pipeline):
             case_id = _generate_case_id(
                 case_class, case_number, year,
             )
-            rapporteur = normalize_name(
-                str(getattr(row, "relator", ""))
-            )
-            decision_type = str(
-                getattr(row, "tipo_decisao", "")
-            ).strip()
-            decision_date = str(
-                getattr(row, "data_decisao", "")
-            ).strip()
-            subject = str(
-                getattr(row, "assunto", "")
-            ).strip()
-            origin_state = str(
-                getattr(row, "uf_origem", "")
-            ).strip()
+            rapporteur = normalize_name(value(row, "relator"))
+            decision_type = value(row, "tipo_decisao")
+            decision_date = value(row, "data_decisao")
+            subject = value(row, "assunto")
+            origin_state = value(row, "uf_origem")
 
             cases.append({
                 "case_id": case_id,
@@ -114,15 +130,14 @@ class StjPipeline(Pipeline):
                     "target_key": case_id,
                 })
 
-            if self.limit and len(cases) >= self.limit:
-                break
-
-        dict_result["cases"] = deduplicate_rows(cases, ["case_id"])
-        dict_result["rapporteur_rels"] = rapporteur_rels
-        logger.info(
-            "[stj] Transformed %d cases", len(dict_result["cases"]),
+        cases = deduplicate_rows(cases, ["case_id"])
+        rapporteur_rels = deduplicate_rows(
+            rapporteur_rels, ["source_key", "target_key"]
         )
-        return dict_result
+        logger.info(
+            "[stj] Transformed %d cases", len(cases),
+        )
+        return {"cases": cases, "rapporteur_rels": rapporteur_rels}
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)

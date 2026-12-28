@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,33 +42,90 @@ class TSEPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_candidates: set[str] = set()
+        self._seen_elections: set[tuple[Any, ...]] = set()
+        self._sq_to_cpf: dict[str, str] = {}
 
-    def extract(self) -> dict[str, pd.DataFrame]:
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Yield candidates before donations, each source in bounded chunks."""
+        self._seen_candidates.clear()
+        self._seen_elections.clear()
+        self._sq_to_cpf.clear()
         tse_dir = Path(self.data_dir) / "tse"
-        dict_result: dict[str, pd.DataFrame] = {}
         if not tse_dir.exists():
             logger.warning("[%s] Data directory not found: %s", self.name, tse_dir)
-            dict_result["raw_candidatos"] = pd.DataFrame()
-            dict_result["raw_doacoes"] = pd.DataFrame()
             return
         candidatos_path = tse_dir / "candidatos.csv"
         doacoes_path = tse_dir / "doacoes.csv"
         if not candidatos_path.exists() or not doacoes_path.exists():
             logger.warning("[%s] Required CSV files not found in %s", self.name, tse_dir)
-            dict_result["raw_candidatos"] = pd.DataFrame()
-            dict_result["raw_doacoes"] = pd.DataFrame()
             return
-        dict_result["raw_candidatos"] = pd.read_csv(
-            candidatos_path, encoding="latin-1", dtype=str,
-            nrows=self.limit,
-            chunksize=self.chunk_size,
-        )
-        dict_result["raw_doacoes"] = pd.read_csv(
-            doacoes_path, encoding="latin-1", dtype=str,
-            nrows=self.limit,
-        )
 
-        return dict_result
+        sources = (
+            ("raw_candidatos", candidatos_path, {
+                "sq_candidato", "cpf", "nome", "ano", "cargo", "uf", "municipio", "partido",
+            }),
+            ("raw_doacoes", doacoes_path, {
+                "sq_candidato", "cpf_cnpj_doador", "nome_doador", "valor", "ano",
+            }),
+        )
+        for key, path, columns in sources:
+            remaining = self.limit if self.limit else None
+            for chunk in pd.read_csv(
+                path,
+                encoding="latin-1",
+                dtype=str,
+                keep_default_na=False,
+                chunksize=self.chunk_size,
+                usecols=lambda column: column in columns,
+            ):
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield key, chunk
+
+    def extract(self) -> dict[str, pd.DataFrame]:
+        """Compatibility extraction for callers requesting complete frames."""
+        collected: dict[str, list[pd.DataFrame]] = {}
+        for key, chunk in self.iter_extract():
+            collected.setdefault(key, []).append(chunk)
+        return {
+            key: pd.concat(chunks, ignore_index=True)
+            for key, chunks in collected.items()
+        }
+
+    def transform_chunk(
+        self, data: tuple[str, pd.DataFrame]
+    ) -> dict[str, list[dict[str, Any]]]:
+        key, frame = data
+        if key == "raw_candidatos":
+            result = self._transform_candidates({"raw_candidatos": frame})
+            result["donations"] = []
+            candidates = result["candidates"]
+            result["candidates"] = [
+                candidate for candidate in candidates
+                if candidate["sq_candidato"] not in self._seen_candidates
+            ]
+            self._seen_candidates.update(
+                candidate["sq_candidato"] for candidate in result["candidates"]
+            )
+            elections: list[dict[str, Any]] = []
+            for election in result["elections"]:
+                election_key = (
+                    election["year"], election["cargo"], election["uf"],
+                    election["municipio"], election["candidate_sq"],
+                )
+                if election_key not in self._seen_elections:
+                    self._seen_elections.add(election_key)
+                    elections.append(election)
+            result["elections"] = elections
+            return result
+        result = self._transform_donations({"raw_doacoes": frame})
+        result.update({"candidates": [], "elections": []})
+        return result
 
     def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
         dict_result: dict[str, list[dict[str, Any]]] = {}
@@ -82,15 +140,22 @@ class TSEPipeline(Pipeline):
         elections: list[dict[str, Any]] = []
         dict_result: dict[str, list[dict[str, Any]]] = {}
 
-        for _, row in data["raw_candidatos"].iterrows():
-            sq = str(row["sq_candidato"]).strip()
-            raw_cpf = str(row["cpf"]).strip()
-            name = normalize_name(str(row["nome"]))
-            ano = int(row["ano"])
-            cargo = normalize_name(str(row["cargo"]))
-            uf = str(row["uf"]).strip().upper()
-            municipio = normalize_name(str(row.get("municipio", "")))
-            partido = str(row.get("partido", "")).strip().upper()
+        raw_candidates = data.get("raw_candidatos", pd.DataFrame())
+        indexes = {name: idx for idx, name in enumerate(raw_candidates.columns)}
+
+        def candidate_value(row: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(row[index]) if index is not None else ""
+
+        for row in raw_candidates.itertuples(index=False, name=None):
+            sq = candidate_value(row, "sq_candidato").strip()
+            raw_cpf = candidate_value(row, "cpf").strip()
+            name = normalize_name(candidate_value(row, "nome"))
+            ano = int(candidate_value(row, "ano"))
+            cargo = normalize_name(candidate_value(row, "cargo"))
+            uf = candidate_value(row, "uf").strip().upper()
+            municipio = normalize_name(candidate_value(row, "municipio"))
+            partido = candidate_value(row, "partido").strip().upper()
 
             # Only store CPF if it's a real value (not the TSE "-4" mask)
             cpf = None
@@ -124,12 +189,19 @@ class TSEPipeline(Pipeline):
         donations: list[dict[str, Any]] = []
         dict_result: dict[str, list[dict[str, Any]]] = {}
 
-        for _, row in data["raw_doacoes"].iterrows():
-            candidate_sq = str(row["sq_candidato"]).strip()
-            donor_doc = strip_document(str(row["cpf_cnpj_doador"]))
-            donor_name = normalize_name(str(row["nome_doador"]))
-            valor = float(str(row["valor"]).replace(",", "."))
-            ano = int(row["ano"])
+        raw_donations = data.get("raw_doacoes", pd.DataFrame())
+        indexes = {name: idx for idx, name in enumerate(raw_donations.columns)}
+
+        def donation_value(row: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(row[index]) if index is not None else ""
+
+        for row in raw_donations.itertuples(index=False, name=None):
+            candidate_sq = donation_value(row, "sq_candidato").strip()
+            donor_doc = strip_document(donation_value(row, "cpf_cnpj_doador"))
+            donor_name = normalize_name(donation_value(row, "nome_doador"))
+            valor = float(donation_value(row, "valor").replace(",", "."))
+            ano = int(donation_value(row, "ano"))
 
             is_company = len(donor_doc) == 14
             donor_doc_fmt = format_cnpj(donor_doc)
@@ -150,6 +222,9 @@ class TSEPipeline(Pipeline):
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)
+        for candidate in data.get("candidates", []):
+            if candidate.get("cpf"):
+                self._sq_to_cpf[candidate["sq_candidato"]] = candidate["cpf"]
 
         # Split candidates: CPF-keyed (dedup by CPF) vs sq_candidato-only
         cpf_candidates = [c for c in data["candidates"] if c.get("cpf")]
@@ -165,10 +240,7 @@ class TSEPipeline(Pipeline):
             loader.load_nodes("Person", nocpf_candidates, key_field="sq_candidato")
 
         # Build sq_candidato→cpf lookup for linking
-        sq_to_cpf: dict[str, str] = {}
-        for c in data["candidates"]:
-            if c.get("cpf"):
-                sq_to_cpf[c["sq_candidato"]] = c["cpf"]
+        sq_to_cpf = self._sq_to_cpf
 
         # Map sq_candidato to Person node via Cypher SET for CANDIDATO_EM linking
         sq_cpf_rows = [{"sq": sq, "cpf": cpf} for sq, cpf in sq_to_cpf.items()]

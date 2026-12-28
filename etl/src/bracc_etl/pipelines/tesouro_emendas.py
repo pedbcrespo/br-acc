@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -64,27 +65,70 @@ class TesouroEmendasPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs,)
+        self._seen_transfer_ids: set[str] = set()
 
     def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers that need a full DataFrame."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield only required CSV columns in bounded chunks."""
+        self._seen_transfer_ids.clear()
         src_dir = Path(self.data_dir) / "tesouro_emendas"
-        raw: pd.DataFrame = pd.DataFrame()
         csv_path = src_dir / "emendas_tesouro.csv"
         if not csv_path.exists():
             msg = f"Tesouro Emendas CSV not found: {csv_path}"
             raise FileNotFoundError(msg)
 
-        raw = pd.read_csv(
+        remaining = self.limit if self.limit else None
+        columns = set(_COL_RENAME)
+        total = 0
+        for chunk in pd.read_csv(
             csv_path,
             dtype=str,
             encoding="latin-1",
             sep=";",
             keep_default_na=False,
             chunksize=self.chunk_size,
-        )
-        logger.info(
-            "[tesouro_emendas] Extracted %d records", len(raw),
-        )
-        return raw
+            usecols=lambda column: column in columns,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                total += len(chunk)
+                yield chunk
+        logger.info("[tesouro_emendas] Extracted %d records", total)
+
+    def transform_chunk(
+        self, data: pd.DataFrame
+    ) -> dict[str, list[dict[str, Any]]]:
+        result = self.transform(data)
+        new_ids = {
+            transfer["transfer_id"]
+            for transfer in result.get("transfers", [])
+            if transfer["transfer_id"] not in self._seen_transfer_ids
+        }
+        self._seen_transfer_ids.update(new_ids)
+        result["transfers"] = [
+            transfer for transfer in result.get("transfers", [])
+            if transfer["transfer_id"] in new_ids
+        ]
+        result["transfer_rels"] = [
+            rel for rel in result.get("transfer_rels", [])
+            if rel["source_key"] in new_ids
+        ]
+        linked_cnpjs = {rel["target_key"] for rel in result["transfer_rels"]}
+        result["companies"] = [
+            company for company in result.get("companies", [])
+            if company["cnpj"] in linked_cnpjs
+        ]
+        return result
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         # Rename columns so itertuples() produces valid attributes
@@ -143,11 +187,11 @@ class TesouroEmendasPipeline(Pipeline):
                     "target_key": cnpj,
                 })
 
-            if self.limit and len(transfers) >= self.limit:
-                break
         dict_result["transfers"] = deduplicate_rows(transfers, ["transfer_id"])
         dict_result["companies"] = deduplicate_rows(companies, ["cnpj"])
-        dict_result["transfer_rels"] = transfer_rels
+        dict_result["transfer_rels"] = deduplicate_rows(
+            transfer_rels, ["source_key", "target_key"]
+        )
 
         logger.info(
             "[tesouro_emendas] Transformed %d transfers, %d companies",

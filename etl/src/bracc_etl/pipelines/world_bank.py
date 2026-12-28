@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,52 +45,80 @@ class WorldBankPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
-        self._raw: pd.DataFrame = pd.DataFrame()
-        self.sanctions: list[dict[str, Any]] = []
+        self._seen_sanction_ids: set[str] = set()
 
     def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting the full CSV."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield World Bank debarment records in bounded chunks."""
+        self._seen_sanction_ids.clear()
         wb_dir = Path(self.data_dir) / "world_bank"
         csv_path = wb_dir / "debarred.csv"
-        raw: pd.DataFrame = pd.DataFrame()
         if not csv_path.exists():
             logger.warning("[world_bank] debarred.csv not found at %s", csv_path)
-            return pd.DataFrame()
+            return
 
-        raw = pd.read_csv(
+        columns = {
+            "Firm Name", "SUPP_NAME", "Country", "COUNTRY_NAME", "From Date",
+            "DEBAR_FROM_DATE", "To Date", "DEBAR_TO_DATE", "Grounds", "DEBAR_REASON",
+        }
+        remaining = self.limit if self.limit else None
+        total = 0
+        for chunk in pd.read_csv(
             csv_path,
             dtype=str,
             keep_default_na=False,
-        )
+            chunksize=self.chunk_size,
+            usecols=lambda column: column in columns,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                total += len(chunk)
+                yield chunk
+        logger.info("[world_bank] Extracted %d rows", total)
 
-        if self.limit:
-            raw = raw.head(self.limit)
-
-        logger.info("[world_bank] Extracted %d rows", len(raw))
-        return raw
+    def transform_chunk(
+        self, data: pd.DataFrame
+    ) -> dict[str, list[dict[str, Any]]]:
+        result = self.transform(data)
+        new_rows = [
+            sanction for sanction in result["sanctions"]
+            if sanction["sanction_id"] not in self._seen_sanction_ids
+        ]
+        self._seen_sanction_ids.update(row["sanction_id"] for row in new_rows)
+        result["sanctions"] = new_rows
+        return result
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         sanctions: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
-        for _, row in data.iterrows():
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
+
+        def value(row: tuple[Any, ...], *columns: str) -> str:
+            for column in columns:
+                index = indexes.get(column)
+                if index is not None and str(row[index]).strip():
+                    return str(row[index]).strip()
+            return ""
+
+        for row in data.itertuples(index=False, name=None):
             # Support both old column names (Firm Name) and new API format (SUPP_NAME)
-            firm_name_raw = str(
-                row.get("Firm Name") or row.get("SUPP_NAME") or ""
-            ).strip()
+            firm_name_raw = value(row, "Firm Name", "SUPP_NAME")
             if not firm_name_raw:
                 continue
 
-            country = str(
-                row.get("Country") or row.get("COUNTRY_NAME") or ""
-            ).strip()
-            from_date = str(
-                row.get("From Date") or row.get("DEBAR_FROM_DATE") or ""
-            ).strip()
-            to_date = str(
-                row.get("To Date") or row.get("DEBAR_TO_DATE") or ""
-            ).strip()
-            grounds = str(
-                row.get("Grounds") or row.get("DEBAR_REASON") or ""
-            ).strip()
+            country = value(row, "Country", "COUNTRY_NAME")
+            from_date = value(row, "From Date", "DEBAR_FROM_DATE")
+            to_date = value(row, "To Date", "DEBAR_TO_DATE")
+            grounds = value(row, "Grounds", "DEBAR_REASON")
 
             sanction_id = _make_debarment_id(firm_name_raw, country, from_date)
 
@@ -105,12 +134,12 @@ class WorldBankPipeline(Pipeline):
                 "source_list": "WORLD_BANK",
             })
 
-        dict_result["sanctions"] = deduplicate_rows(sanctions, ["sanction_id"])
+        sanctions = deduplicate_rows(sanctions, ["sanction_id"])
         logger.info(
             "[world_bank] Transformed %d InternationalSanction nodes",
-            len(dict_result["sanctions"]),
+            len(sanctions),
         )
-        return dict_result
+        return {"sanctions": sanctions}
 
     def load(self, dict_result: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)

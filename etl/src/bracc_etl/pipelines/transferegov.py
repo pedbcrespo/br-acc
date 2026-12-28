@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,10 +16,13 @@ from bracc_etl.loader import Neo4jBatchLoader
 from bracc_etl.transforms import (
     deduplicate_rows,
     format_cnpj,
+    format_cpf,
     normalize_name,
     parse_date,
     strip_document,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_brl(value: str | None) -> float:
@@ -57,37 +62,136 @@ class TransferegovPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._amendment_totals: dict[str, dict[str, Any]] = {}
+
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Read amendments first, then dependent files, all in bounded chunks."""
+        self._amendment_totals = {}
+        src_dir = Path(self.data_dir) / "transferegov"
+        sources = (
+            ("raw_emendas", "EmendasParlamentares.csv", {
+                "Código da Emenda", "Código do Autor da Emenda", "Nome do Autor da Emenda",
+                "Tipo de Emenda", "Nome Função", "Município", "UF", "Valor Empenhado",
+                "Valor Pago",
+            }),
+            ("raw_favorecidos", "EmendasParlamentares_PorFavorecido.csv", {
+                "Código da Emenda", "Código do Favorecido", "Tipo Favorecido", "Favorecido",
+                "Valor Recebido", "Município Favorecido", "UF Favorecido",
+            }),
+            ("raw_convenios", "EmendasParlamentares_Convenios.csv", {
+                "Código da Emenda", "Número Convênio", "Convenente", "Objeto Convênio",
+                "Valor Convênio", "Data Publicação Convênio", "Nome Função",
+            }),
+        )
+        for key, filename, columns in sources:
+            path = src_dir / filename
+            if not path.exists():
+                logger.warning("[transferegov] Source file not found: %s", path)
+                continue
+            remaining = self.limit if self.limit else None
+            for chunk in pd.read_csv(
+                path,
+                dtype=str,
+                encoding="latin-1",
+                sep=";",
+                keep_default_na=False,
+                chunksize=self.chunk_size,
+                usecols=lambda column: column in columns,
+            ):
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield key, chunk
+            if key == "raw_emendas":
+                yield "raw_emendas_done", pd.DataFrame()
 
     def extract(self) -> dict[str, pd.DataFrame]:
-        src_dir = Path(self.data_dir) / "transferegov"
-        dict_result: dict[str, pd.DataFrame] = {}
-        dict_result["raw_emendas"] = pd.read_csv(
-            src_dir / "EmendasParlamentares.csv",
-            dtype=str,
-            encoding="latin-1",
-            sep=";",
-            keep_default_na=False,
-            chunksize=self.chunk_size,
-        )
-        dict_result["raw_favorecidos"] = pd.read_csv(
-            src_dir / "EmendasParlamentares_PorFavorecido.csv",
-            dtype=str,
-            encoding="latin-1",
-            sep=";",
-            keep_default_na=False,
-            chunksize=self.chunk_size,
-        )
-        dict_result["raw_convenios"] = pd.read_csv(
-            src_dir / "EmendasParlamentares_Convenios.csv",
-            dtype=str,
-            encoding="latin-1",
-            sep=";",
-            keep_default_na=False,
-            chunksize=self.chunk_size,
-        )
-        return dict_result
+        """Compatibility extraction for callers requesting complete frames."""
+        collected: dict[str, list[pd.DataFrame]] = {}
+        for key, chunk in self.iter_extract():
+            collected.setdefault(key, []).append(chunk)
+        return {
+            key: pd.concat(chunks, ignore_index=True)
+            for key, chunks in collected.items()
+        }
 
-    def transform(self, data: dict[str, pd.DataFrame]) -> None:
+    def transform_chunk(
+        self, data: tuple[str, pd.DataFrame]
+    ) -> dict[str, list[dict[str, Any]]]:
+        key, frame = data
+        if key == "raw_emendas":
+            return self._accumulate_amendments(frame)
+        if key == "raw_emendas_done":
+            self._amendment_totals.clear()
+            return {}
+        if key == "raw_favorecidos":
+            return self._transform_favorecidos(frame)
+        if key == "raw_convenios":
+            return self._transform_convenios(frame)
+        return {}
+
+    def _accumulate_amendments(
+        self, frame: pd.DataFrame
+    ) -> dict[str, list[dict[str, Any]]]:
+        positions = {name: idx for idx, name in enumerate(frame.columns)}
+        code_index = positions.get("Código da Emenda")
+        if code_index is None:
+            return {"amendments": [], "authors": [], "author_rels": []}
+
+        def value(row: tuple[Any, ...], column: str) -> str:
+            index = positions.get(column)
+            return str(row[index]).strip() if index is not None else ""
+
+        touched: dict[str, None] = {}
+        for row in frame.itertuples(index=False, name=None):
+            code = value(row, "Código da Emenda")
+            if not code or code.lower() == "sem informação":
+                continue
+            aggregate = self._amendment_totals.get(code)
+            if aggregate is None:
+                aggregate = {
+                    "amendment_id": code,
+                    "type": value(row, "Tipo de Emenda"),
+                    "function": normalize_name(value(row, "Nome Função")),
+                    "municipality": value(row, "Município"),
+                    "uf": value(row, "UF"),
+                    "value_committed": 0.0,
+                    "value_paid": 0.0,
+                    "author_key": value(row, "Código do Autor da Emenda"),
+                    "author_name": normalize_name(value(row, "Nome do Autor da Emenda")),
+                }
+                self._amendment_totals[code] = aggregate
+            aggregate["value_committed"] += _parse_brl(
+                value(row, "Valor Empenhado")
+            )
+            aggregate["value_paid"] += _parse_brl(value(row, "Valor Pago"))
+            touched.setdefault(code, None)
+
+        amendments = [
+            {key: val for key, val in self._amendment_totals[code].items()
+             if key not in {"author_key", "author_name"}}
+            for code in touched
+        ]
+        authors: list[dict[str, Any]] = []
+        author_rels: list[dict[str, Any]] = []
+        for code in touched:
+            aggregate = self._amendment_totals[code]
+            author_key = aggregate["author_key"]
+            if author_key and author_key != "S/I":
+                authors.append({"author_key": author_key, "name": aggregate["author_name"]})
+                author_rels.append({"source_key": author_key, "target_key": code})
+        return {
+            "amendments": amendments,
+            "authors": deduplicate_rows(authors, ["author_key"]),
+            "author_rels": deduplicate_rows(author_rels, ["source_key", "target_key"]),
+        }
+
+    def transform(
+        self, data: dict[str, pd.DataFrame]
+    ) -> dict[str, list[dict[str, Any]]]:
         dict_result: dict[str, list[dict[str, Any]]] = {}
 
         dict_result.update(self._transform_amendments(data["raw_emendas"]))
@@ -194,8 +298,6 @@ class TransferegovPipeline(Pipeline):
             elif tipo == "Pessoa Fisica" and len(digits) == 11:
                 # Individual CPFs — we don't store raw CPFs for non-PEPs,
                 # but we still create Person nodes for graph linkage
-                from bracc_etl.transforms import format_cpf
-
                 cpf = format_cpf(doc_raw)
                 persons.append({
                     "cpf": cpf,
@@ -321,6 +423,7 @@ class TransferegovPipeline(Pipeline):
                     "r.uf = row.uf"
                 )
                 loader.run_query(query, company_rels)
+                del company_rels
 
             if person_rels:
                 query = (
@@ -333,6 +436,7 @@ class TransferegovPipeline(Pipeline):
                     "r.uf = row.uf"
                 )
                 loader.run_query(query, person_rels)
+                del person_rels
 
         # 7. Convenio nodes
         if convenios:
