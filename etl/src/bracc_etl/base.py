@@ -1,32 +1,96 @@
-from typing import Any
-import logging
-import pandas as pd
-import psutil
-import os
-import gc
-from abc import ABC, abstractmethod
-from datetime import UTC, datetime
+from __future__ import annotations
 
+import logging
+import os
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
 from neo4j import Driver
 
 logger = logging.getLogger(__name__)
 
-def calculate_dynamic_chunksize(row_size_estimate_kb: int = 2, target_memory_fraction: float = 0.1) -> int:
+_DEFAULT_CHUNK_SIZE = 50_000
+_MAX_CHUNK_SIZE = 100_000
+_CGROUP_MEMORY_FILES = (
+    (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+    (
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ),
+)
+
+
+def _available_memory_bytes() -> int | None:
+    """Return memory available to this process, preferring container limits."""
+    for limit_path, usage_path in _CGROUP_MEMORY_FILES:
+        try:
+            limit_text = limit_path.read_text(encoding="ascii").strip()
+            if limit_text == "max":
+                continue
+            limit = int(limit_text)
+            usage = int(usage_path.read_text(encoding="ascii").strip())
+            # cgroup v1 uses a very large number to represent no effective limit.
+            if limit > 1 << 60:
+                continue
+            return max(0, limit - usage)
+        except (OSError, ValueError):
+            continue
+
+    # Linux hosts without a cgroup memory limit.
     try:
-        available_mem_bytes = psutil.virtual_memory().available
-        available_mem_kb = available_mem_bytes / 1024
-        target_mem_kb = available_mem_kb * target_memory_fraction
-        chunk_size = int(target_mem_kb / row_size_estimate_kb)
-        chunk_size = max(10_000, min(chunk_size, 100_000))
-        return chunk_size
-        
-    except Exception as e:
-        logger.warning(f"Erro, default value 50.000: {e}")
-        return 50_000
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+
+    # Portable fallback where sysconf exposes physical memory. It is only used
+    # when neither cgroup limits nor Linux's MemAvailable value are available.
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        available_pages = os.sysconf("SC_AVPHYS_PAGES")
+        return int(page_size * available_pages)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def calculate_dynamic_chunksize(
+    row_size_estimate_kb: int = 2,
+    target_memory_fraction: float = 0.1,
+) -> int:
+    """Estimate a conservative row count using memory visible to the process.
+
+    In containers this uses the remaining cgroup memory rather than the host's
+    total RAM. The estimate is only a default; callers can still choose an
+    explicit chunk size for unusually wide or narrow records.
+    """
+    if row_size_estimate_kb <= 0:
+        raise ValueError("row_size_estimate_kb must be greater than zero")
+    if not 0 < target_memory_fraction <= 1:
+        raise ValueError("target_memory_fraction must be in (0, 1]")
+
+    available_bytes = _available_memory_bytes()
+    if available_bytes is None:
+        logger.info("Could not detect available memory; using %d rows", _DEFAULT_CHUNK_SIZE)
+        return _DEFAULT_CHUNK_SIZE
+
+    target_bytes = available_bytes * target_memory_fraction
+    estimated_row_bytes = row_size_estimate_kb * 1024
+    return max(1, min(int(target_bytes // estimated_row_bytes), _MAX_CHUNK_SIZE))
 
 
 class Pipeline(ABC):
-    """Base class for all ETL pipelines."""
+    """Base class for ETL pipelines, with chunk-oriented lifecycle hooks.
+
+    Existing pipelines can keep implementing ``extract``, ``transform`` and
+    ``load``. To stream large sources, override ``iter_extract`` to yield one
+    bounded input chunk at a time. Each chunk is transformed and loaded before
+    the next one is requested.
+    """
 
     name: str
     source_id: str
@@ -46,33 +110,56 @@ class Pipeline(ABC):
         self.chunk_size = chunk_size if chunk_size is not None else calculate_dynamic_chunksize()
         self.neo4j_database = neo4j_database or os.getenv("NEO4J_DATABASE", "neo4j")
         self.history = history
-        self.rows_in: int = 0
-        self.rows_loaded: int = 0
+        self.rows_in = 0
+        self.rows_loaded = 0
         source_key = getattr(self, "source_id", getattr(self, "name", "unknown_source"))
         self.run_id = f"{source_key}_{datetime.now(tz=UTC).strftime('%Y%m%d%H%M%S')}"
 
     @abstractmethod
     def extract(self) -> pd.DataFrame | list[Any] | dict[str, Any]:
-        """Download raw data from source. Return an iterable or DataFrame for transformation."""
+        """Extract input data for a pipeline run."""
 
     @abstractmethod
-    def transform(self, data) -> pd.DataFrame | list[Any] | dict[str, Any]:
-        """Normalize, deduplicate, and prepare data for loading."""
+    def transform(self, data: Any) -> Any:
+        """Normalize and prepare extracted data for loading."""
+
     @abstractmethod
-    def load(self, data) -> None:
+    def load(self, data: Any) -> None:
         """Load transformed data into Neo4j."""
 
+    def iter_extract(self) -> Iterator[Any]:
+        """Yield extracted input units; override this to stream source chunks.
+
+        The default preserves the existing pipeline contract by yielding the
+        complete result from ``extract`` once.
+        """
+        yield self.extract()
+
+    def transform_chunk(self, data: Any) -> Any:
+        """Transform one input unit. Override for chunk-specific behavior."""
+        return self.transform(data)
+
+    def load_chunk(self, data: Any) -> None:
+        """Load one transformed unit. Override for chunk-specific behavior."""
+        self.load(data)
+
     def run(self) -> None:
-        """Execute the full ETL pipeline."""
+        """Execute extraction, transformation and loading one unit at a time."""
         started_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._upsert_ingestion_run(status="running", started_at=started_at)
         try:
-            logger.info("[%s] Starting extraction...", self.name)
-            data_source = self.extract()
-            logger.info("[%s] Starting transformation...", self.name)
-            transformed_data = self.transform(data_source)
-            logger.info("[%s] Starting load...", self.name)
-            self.load(transformed_data)
+            logger.info("[%s] Starting chunk-oriented ETL...", self.name)
+            chunks_processed = 0
+            for chunks_processed, raw_chunk in enumerate(self.iter_extract(), start=1):
+                logger.info("[%s] Transforming chunk %d...", self.name, chunks_processed)
+                transformed_chunk = self.transform_chunk(raw_chunk)
+                # Drop the raw reference before Neo4j writes so the peak does
+                # not include both full representations of this chunk.
+                del raw_chunk
+
+                logger.info("[%s] Loading chunk %d...", self.name, chunks_processed)
+                self.load_chunk(transformed_chunk)
+                del transformed_chunk
 
             finished_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             self._upsert_ingestion_run(
@@ -80,8 +167,7 @@ class Pipeline(ABC):
                 started_at=started_at,
                 finished_at=finished_at,
             )
-            logger.info("[%s] Pipeline complete.", self.name)
-
+            logger.info("[%s] Pipeline complete (%d chunks).", self.name, chunks_processed)
         except Exception as exc:
             finished_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             self._upsert_ingestion_run(
@@ -128,4 +214,3 @@ class Pipeline(ABC):
                 session.run(query, params)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[%s] failed to persist IngestionRun: %s", self.name, exc)
-        

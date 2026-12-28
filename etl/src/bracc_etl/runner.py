@@ -4,6 +4,7 @@ import os
 import click
 from neo4j import GraphDatabase
 
+from bracc_etl.download_estimates import DOWNLOAD_ESTIMATES, DownloadEstimate
 from bracc_etl.linking_hooks import run_post_load_hooks
 from bracc_etl.pipelines.bcb import BcbPipeline
 from bracc_etl.pipelines.bndes import BndesPipeline
@@ -104,6 +105,35 @@ PIPELINES: dict[str, type] = {
 }
 
 
+def _ordered_sources(
+    sources: list[str] | tuple[str, ...] | None = None,
+    *,
+    largest_first: bool = False,
+) -> list[str]:
+    """Sort pipeline names by their configured fixed transfer-size estimates."""
+    requested = list(dict.fromkeys(sources if sources is not None else PIPELINES))
+    unknown_names = [source for source in requested if source not in PIPELINES]
+    if unknown_names:
+        raise click.ClickException(f"Unknown source(s): {', '.join(unknown_names)}")
+
+    unknown_estimate = DownloadEstimate(None, "desconhecida", "sem estimativa cadastrada")
+    known = [
+        source
+        for source in requested
+        if DOWNLOAD_ESTIMATES.get(source, unknown_estimate).size_gb is not None
+    ]
+    unknown = [
+        source
+        for source in requested
+        if DOWNLOAD_ESTIMATES.get(source, unknown_estimate).size_gb is None
+    ]
+    known.sort(
+        key=lambda source: DOWNLOAD_ESTIMATES[source].size_gb or 0,
+        reverse=largest_first,
+    )
+    return [*known, *sorted(unknown)]
+
+
 @click.group()
 def cli() -> None:
     """BR-ACC ETL — Data ingestion pipelines for Brazilian public data."""
@@ -118,7 +148,12 @@ def cli() -> None:
 @click.option("--neo4j-database", default="neo4j", help="Neo4j database")
 @click.option("--data-dir", default="./data", help="Directory for downloaded data")
 @click.option("--limit", type=int, default=None, help="Limit rows processed")
-@click.option("--chunk-size", type=int, default=50_000, help="Chunk size for batch processing")
+@click.option(
+    "--chunk-size",
+    type=int,
+    default=None,
+    help="Chunk size for batch processing (defaults to the detected available memory)",
+)
 @click.option(
     "--linking-tier",
     type=click.Choice(["community", "full"]),
@@ -137,7 +172,7 @@ def run(
     neo4j_database: str,
     data_dir: str,
     limit: int | None,
-    chunk_size: int,
+    chunk_size: int | None,
     linking_tier: str,
     streaming: bool,
     start_phase: int,
@@ -174,6 +209,106 @@ def run(
         )
     finally:
         driver.close()
+
+
+@cli.command("run-all")
+@click.option(
+    "--source",
+    "selected_sources",
+    multiple=True,
+    help="Pipeline to include; repeat to select several. Default: all pipelines.",
+)
+@click.option("--neo4j-uri", default="bolt://localhost:7687", help="Neo4j URI")
+@click.option("--neo4j-user", default="neo4j", help="Neo4j user")
+@click.option("--neo4j-password", required=True, help="Neo4j password")
+@click.option("--neo4j-database", default="neo4j", help="Neo4j database")
+@click.option("--data-dir", default="./data", help="Directory for downloaded data")
+@click.option("--limit", type=int, default=None, help="Limit rows processed per pipeline")
+@click.option(
+    "--chunk-size",
+    type=int,
+    default=None,
+    help="Chunk size (defaults to the detected available memory)",
+)
+@click.option(
+    "--linking-tier",
+    type=click.Choice(["community", "full"]),
+    default=os.getenv("LINKING_TIER", "full"),
+    show_default=True,
+    help="Post-load linking strategy tier",
+)
+@click.option("--streaming/--no-streaming", default=False, help="Use streaming where supported")
+@click.option("--start-phase", type=int, default=1, help="Streaming start phase")
+@click.option("--history/--no-history", default=False, help="Enable history mode when supported")
+@click.option(
+    "--largest-first",
+    is_flag=True,
+    help="Reverse the estimate order; default runs smallest sources first",
+)
+def run_all(
+    selected_sources: tuple[str, ...],
+    neo4j_uri: str,
+    neo4j_user: str,
+    neo4j_password: str,
+    neo4j_database: str,
+    data_dir: str,
+    limit: int | None,
+    chunk_size: int | None,
+    linking_tier: str,
+    streaming: bool,
+    start_phase: int,
+    history: bool,
+    largest_first: bool,
+) -> None:
+    """Run pipelines in ascending estimated download-size order."""
+    os.environ["NEO4J_DATABASE"] = neo4j_database
+    sources_in_order = _ordered_sources(
+        selected_sources or None,
+        largest_first=largest_first,
+    )
+    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+    failed: list[tuple[str, str]] = []
+    try:
+        total = len(sources_in_order)
+        for index, source in enumerate(sources_in_order, start=1):
+            estimate = DOWNLOAD_ESTIMATES.get(
+                source,
+                DownloadEstimate(None, "desconhecida", "sem estimativa cadastrada"),
+            ).size_gb
+            estimate_label = f"{estimate:.2f} GB" if estimate is not None else "n/d"
+            click.echo(
+                f"[{index}/{total}] {source} (estimated download: {estimate_label})"
+            )
+            try:
+                pipeline = PIPELINES[source](
+                    driver=driver,
+                    data_dir=data_dir,
+                    limit=limit,
+                    chunk_size=chunk_size,
+                    history=history,
+                )
+                if streaming and hasattr(pipeline, "run_streaming"):
+                    pipeline.run_streaming(start_phase=start_phase)
+                else:
+                    pipeline.run()
+                run_post_load_hooks(
+                    driver=driver,
+                    source=source,
+                    neo4j_database=neo4j_database,
+                    linking_tier=linking_tier,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed.append((source, str(exc)))
+                click.echo(f"  FAILED: {exc}", err=True)
+    finally:
+        driver.close()
+
+    if failed:
+        details = "; ".join(f"{source}: {error[:200]}" for source, error in failed)
+        raise click.ClickException(
+            f"{len(failed)} of {len(sources_in_order)} pipelines failed: {details}"
+        )
+    click.echo(f"Completed {len(sources_in_order)} pipelines in estimated-size order.")
 
 
 def _resolve_rf_release_inline(year_month: str | None = None) -> str:
@@ -371,6 +506,41 @@ def sources(show_status: bool, neo4j_uri: str, neo4j_user: str, neo4j_password: 
             )
     finally:
         driver.close()
+
+
+@cli.command("download-plan")
+@click.option(
+    "--largest-first",
+    is_flag=True,
+    help="Show the largest estimated downloads first (default: smallest first)",
+)
+def download_plan(largest_first: bool) -> None:
+    """Show a fixed estimate-based order for acquiring source data."""
+    sources_in_order = _ordered_sources(largest_first=largest_first)
+
+    click.echo("Estimativa fixa de download completo (GB decimais, geralmente compactado).")
+    click.echo(
+        "Ordem sugerida: menor volume primeiro. "
+        "Não representa RAM nem espaço descompactado.\n"
+    )
+    click.echo(f"{'Fonte':<20} {'GB aprox.':>10} {'Confiança':<13} Escopo")
+    click.echo("-" * 100)
+    for source in sources_in_order:
+        estimate = DOWNLOAD_ESTIMATES.get(
+            source,
+            DownloadEstimate(None, "desconhecida", "sem estimativa cadastrada"),
+        )
+        size = f"{estimate.size_gb:.2f}" if estimate.size_gb is not None else "n/d"
+        click.echo(f"{source:<20} {size:>10} {estimate.confidence:<13} {estimate.scope}")
+
+    total_gb = sum(
+        estimate.size_gb or 0
+        for estimate in DOWNLOAD_ESTIMATES.values()
+        if estimate.size_gb is not None
+    )
+    click.echo("-" * 100)
+    click.echo(f"Total estimado das fontes conhecidas: {total_gb:.2f} GB")
+    click.echo("Tamanhos são aproximações manuais; valide antes de reservar disco ou banda.")
 
 
 if __name__ == "__main__":
