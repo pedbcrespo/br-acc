@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,34 +39,66 @@ class SanctionsPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> dict[str, pd.DataFrame]:
+    def iter_extract(self) -> Iterator[tuple[str, int, pd.DataFrame]]:
+        """Yield CEIS and CNEP records in chunks with stable row offsets."""
         sanctions_dir = Path(self.data_dir) / "sanctions"
-        raw_ceis: pd.DataFrame = pd.DataFrame()
-        raw_cnep: pd.DataFrame = pd.DataFrame()
         if not sanctions_dir.exists():
             logger.warning("[%s] Data directory not found: %s", self.name, sanctions_dir)
-            return {"raw_ceis": pd.DataFrame(), "raw_cnep": pd.DataFrame()}
+            return
         ceis_path = sanctions_dir / "ceis.csv"
         cnep_path = sanctions_dir / "cnep.csv"
         if not ceis_path.exists() or not cnep_path.exists():
             logger.warning("[%s] Required CSV files not found in %s", self.name, sanctions_dir)
-            return {"raw_ceis": pd.DataFrame(), "raw_cnep": pd.DataFrame()}
-        raw_ceis = pd.read_csv(
-            ceis_path, dtype=str, encoding="latin-1", keep_default_na=False, chunksize=self.chunk_size
-        )
-        raw_cnep = pd.read_csv(
-            cnep_path, dtype=str, encoding="latin-1", keep_default_na=False, chunksize=self.chunk_size
-        )
-        return {"raw_ceis": raw_ceis, "raw_cnep": raw_cnep}
+            return
+        for sanction_type, path in (("CEIS", ceis_path), ("CNEP", cnep_path)):
+            remaining = self.limit if self.limit else None
+            offset = 0
+            for chunk in pd.read_csv(
+                path,
+                dtype=str,
+                encoding="latin-1",
+                keep_default_na=False,
+                chunksize=self.chunk_size,
+                usecols=["cpf_cnpj", "nome", "data_inicio", "data_fim", "motivo"],
+            ):
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                yield sanction_type, offset, chunk
+                offset += len(chunk)
 
-    def _process_rows(self, df: pd.DataFrame, sanction_type: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def extract(self) -> dict[str, pd.DataFrame]:
+        """Compatibility extraction for callers requesting complete DataFrames."""
+        sanctions_dir = Path(self.data_dir) / "sanctions"
+        return {
+            "raw_ceis": pd.read_csv(
+                sanctions_dir / "ceis.csv", dtype=str, encoding="latin-1", keep_default_na=False,
+            ) if (sanctions_dir / "ceis.csv").exists() else pd.DataFrame(),
+            "raw_cnep": pd.read_csv(
+                sanctions_dir / "cnep.csv", dtype=str, encoding="latin-1", keep_default_na=False,
+            ) if (sanctions_dir / "cnep.csv").exists() else pd.DataFrame(),
+        }
+
+    def _process_rows(
+        self, df: pd.DataFrame, sanction_type: str, row_offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         sanctions: list[dict[str, Any]] = []
         entities: list[dict[str, Any]] = []
+        if df.empty:
+            return sanctions, entities
 
-        for idx, row in df.iterrows():
-            doc_raw = str(row["cpf_cnpj"])
+        indexes = {name: idx for idx, name in enumerate(df.columns)}
+        doc_idx = indexes["cpf_cnpj"]
+        name_idx = indexes["nome"]
+        start_idx = indexes["data_inicio"]
+        end_idx = indexes["data_fim"]
+        reason_idx = indexes["motivo"]
+        for idx, values in enumerate(df.itertuples(index=False, name=None)):
+            doc_raw = str(values[doc_idx])
             digits = strip_document(doc_raw)
-            nome = normalize_name(str(row["nome"]))
+            nome = normalize_name(str(values[name_idx]))
             is_company = len(digits) == 14
 
             if is_company:
@@ -75,9 +108,9 @@ class SanctionsPipeline(Pipeline):
             else:
                 doc_formatted = digits
 
-            sanction_id = f"{sanction_type}_{digits}_{idx}"
-            date_start = parse_date(str(row["data_inicio"]))
-            date_end_raw = parse_date(str(row["data_fim"]))
+            sanction_id = f"{sanction_type}_{digits}_{row_offset + idx}"
+            date_start = parse_date(str(values[start_idx]))
+            date_end_raw = parse_date(str(values[end_idx]))
             date_end = date_end_raw if date_end_raw else None
 
             sanctions.append({
@@ -85,7 +118,7 @@ class SanctionsPipeline(Pipeline):
                 "type": sanction_type,
                 "date_start": date_start,
                 "date_end": date_end,
-                "reason": str(row["motivo"]).strip(),
+                "reason": str(values[reason_idx]).strip(),
                 "source": sanction_type,
             })
 
@@ -103,10 +136,19 @@ class SanctionsPipeline(Pipeline):
 
         return sanctions, entities
 
-    def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
-        raw_ceis = data["raw_ceis"]
-        raw_cnep = data["raw_cnep"]
+    def transform(
+        self, data: tuple[str, int, pd.DataFrame] | dict[str, pd.DataFrame],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if isinstance(data, tuple):
+            sanction_type, offset, chunk = data
+            sanctions, entities = self._process_rows(chunk, sanction_type, offset)
+            return {
+                "sanctions": deduplicate_rows(sanctions, ["sanction_id"]),
+                "entities": entities,
+            }
 
+        raw_ceis = data.get("raw_ceis", pd.DataFrame())
+        raw_cnep = data.get("raw_cnep", pd.DataFrame())
         ceis_sanctions, ceis_entities = self._process_rows(raw_ceis, "CEIS")
         cnep_sanctions, cnep_entities = self._process_rows(raw_cnep, "CNEP")
 
@@ -120,25 +162,39 @@ class SanctionsPipeline(Pipeline):
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
         loader = Neo4jBatchLoader(self.driver)
+        sanctions = data.get("sanctions", [])
+        entities = data.get("entities", [])
 
-        if data["sanctions"]:
-            loader.load_nodes("Sanction", data["sanctions"], key_field="sanction_id")
+        if sanctions:
+            loader.load_nodes("Sanction", sanctions, key_field="sanction_id")
 
-        for ent in data["entities"]:
-            label = ent["entity_label"]
-            key_field = ent["entity_key_field"]
-            doc = ent["entity_doc"]
-            name = ent["entity_name"]
+        company_nodes = deduplicate_rows(
+            [
+                {
+                    "cnpj": entity["entity_doc"],
+                    "name": entity["entity_name"],
+                    "razao_social": entity["entity_name"],
+                }
+                for entity in entities if entity["entity_label"] == "Company"
+            ],
+            ["cnpj"],
+        )
+        person_nodes = deduplicate_rows(
+            [
+                {"cpf": entity["entity_doc"], "name": entity["entity_name"]}
+                for entity in entities if entity["entity_label"] == "Person"
+            ],
+            ["cpf"],
+        )
+        if company_nodes:
+            loader.load_nodes("Company", company_nodes, key_field="cnpj")
+        if person_nodes:
+            loader.load_nodes("Person", person_nodes, key_field="cpf")
 
-            node_row: dict[str, Any] = {key_field: doc, "name": name}
-            if label == "Company":
-                node_row["razao_social"] = name
-            loader.load_nodes(label, [node_row], key_field=key_field)
-
-        if data["sanctions"]:
+        if entities:
             rel_rows = [
-                {"source_key": e["source_key"], "target_key": e["target_key"]}
-                for e in data["sanctions"]
+                {"source_key": entity["source_key"], "target_key": entity["target_key"]}
+                for entity in entities
             ]
 
             query = (
@@ -150,4 +206,4 @@ class SanctionsPipeline(Pipeline):
                 "WHERE entity IS NOT NULL "
                 "MERGE (entity)-[:SANCIONADA]->(s)"
             )
-            loader.run_query(query, rel_rows)
+            loader.run_query_with_retry(query, rel_rows)

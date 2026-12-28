@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -68,58 +69,127 @@ class QueridoDiarioPipeline(Pipeline):
         super().__init__(driver, data_dir, limit=limit, **kwargs)
         self.run_id = f"{self.name}_{pd.Timestamp.utcnow().strftime('%Y%m%d%H%M%S')}"
 
-    def extract(self) -> list[dict[str, str]]:
+    def _iter_json_array(self, json_path: Path) -> Iterator[dict[str, Any]]:
+        """Yield objects from a top-level acts list without loading the file whole."""
+        decoder = json.JSONDecoder()
+        buffer = ""
+        eof = False
+        with json_path.open(encoding="utf-8") as source:
+            while not buffer.strip() and not eof:
+                buffer = source.read(64 * 1024)
+                eof = not buffer
+            buffer = buffer.lstrip()
+            if buffer.startswith("["):
+                buffer = buffer[1:]
+            elif buffer.startswith("{"):
+                match = re.search(r'"acts"\s*:\s*\[', buffer)
+                while match is None and not eof:
+                    more = source.read(64 * 1024)
+                    eof = not more
+                    buffer += more
+                    match = re.search(r'"acts"\s*:\s*\[', buffer)
+                if match is None:
+                    raise ValueError(f"No acts array found in {json_path}")
+                buffer = buffer[match.end():]
+            else:
+                raise ValueError(f"Unexpected JSON format in {json_path}")
+
+            while True:
+                buffer = buffer.lstrip()
+                if buffer.startswith(","):
+                    buffer = buffer[1:].lstrip()
+                if buffer.startswith("]"):
+                    return
+                try:
+                    item, end = decoder.raw_decode(buffer)
+                except json.JSONDecodeError:
+                    more = source.read(64 * 1024)
+                    eof = not more
+                    buffer += more
+                    if eof:
+                        raise
+                    continue
+                if isinstance(item, dict):
+                    yield item
+                buffer = buffer[end:]
+
+    def iter_extract(self) -> Iterator[list[dict[str, str]]]:
+        """Read CSV, JSONL, and JSON sources incrementally in bounded batches."""
         src_dir = Path(self.data_dir) / "querido_diario"
         if not src_dir.exists():
             logger.warning("[querido_diario] data dir not found: %s", src_dir)
             return
 
-        records: list[dict[str, str]] = []
+        batch: list[dict[str, str]] = []
+        total = 0
+
+        def add_record(row: dict[str, Any]) -> list[dict[str, str]] | None:
+            nonlocal total, batch
+            if self.limit and total >= self.limit:
+                return None
+            batch.append({str(key): str(value) for key, value in row.items()})
+            total += 1
+            if len(batch) >= self.chunk_size:
+                ready = batch
+                batch = []
+                return ready
+            return None
 
         csv_path = src_dir / "acts.csv"
         if csv_path.exists():
-            df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-            for row in df.to_dict("records"):
-                records.append({str(k): str(v) for k, v in row.items()})
+            for chunk in pd.read_csv(
+                csv_path, dtype=str, keep_default_na=False, chunksize=self.chunk_size,
+            ):
+                for row in chunk.to_dict("records"):
+                    ready = add_record(row)
+                    if ready:
+                        yield ready
+                    if self.limit and total >= self.limit:
+                        break
+                if self.limit and total >= self.limit:
+                    break
 
         jsonl_path = src_dir / "acts.jsonl"
-        if jsonl_path.exists():
-            for line in jsonl_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(payload, dict):
-                    records.append({k: str(v) for k, v in payload.items()})
+        if jsonl_path.exists() and (not self.limit or total < self.limit):
+            with jsonl_path.open(encoding="utf-8") as source:
+                for line in source:
+                    if self.limit and total >= self.limit:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(payload, dict):
+                        ready = add_record(payload)
+                        if ready:
+                            yield ready
 
         json_path = src_dir / "acts.json"
-        if json_path.exists():
+        if json_path.exists() and (not self.limit or total < self.limit):
             try:
-                payload = json.loads(json_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                payload = []
+                for payload in self._iter_json_array(json_path):
+                    if self.limit and total >= self.limit:
+                        break
+                    ready = add_record(payload)
+                    if ready:
+                        yield ready
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.warning("[querido_diario] Failed to parse %s: %s", json_path.name, exc)
 
-            if isinstance(payload, list):
-                for row in payload:
-                    if isinstance(row, dict):
-                        records.append({str(k): str(v) for k, v in row.items()})
-            elif isinstance(payload, dict) and isinstance(payload.get("acts"), list):
-                for row in payload["acts"]:
-                    if isinstance(row, dict):
-                        records.append({str(k): str(v) for k, v in row.items()})
+        if batch:
+            yield batch
+        logger.info("[querido_diario] extracted %d records", total)
 
-        if self.limit:
-            records = records[: self.limit]
-
-        logger.info("[querido_diario] extracted %d records", len(records))
-        return records
+    def extract(self) -> list[dict[str, str]]:
+        """Compatibility extraction for callers requesting all records."""
+        return [record for batch in self.iter_extract() for record in batch]
 
     def transform(self, raw_acts: list[dict[str, str]]) -> dict[str, list[dict[str, Any]]]:
         if not raw_acts:
-            return
+            return {"acts": [], "company_mentions": []}
 
         acts: list[dict[str, Any]] = []
         mentions: list[dict[str, Any]] = []
@@ -184,7 +254,10 @@ class QueridoDiarioPipeline(Pipeline):
     
         return {
             "acts": deduplicate_rows(acts, ["municipal_gazette_act_id"]),
-            "company_mentions": deduplicate_rows(mentions,["cnpj", "target_key", "method", "extract_span"],),
+            "company_mentions": deduplicate_rows(
+                mentions,
+                ["cnpj", "target_key", "method", "extract_span"],
+            ),
         }
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:

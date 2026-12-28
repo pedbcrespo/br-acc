@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -111,12 +112,14 @@ class SenadoCpisPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
         self.run_id = f"{self.name}_{pd.Timestamp.utcnow().strftime('%Y%m%d%H%M%S')}"
+        self._inquiry_date_lookup: dict[str, tuple[str, str]] = {}
+        self._cpis_by_inquiry: dict[str, dict[str, Any]] = {}
 
     def _read_csv_optional(self, path: Path) -> pd.DataFrame:
         if not path.exists():
             return pd.DataFrame()
         try:
-            return pd.read_csv(path, dtype=str, keep_default_na=False, chunksize=self.chunk_size)
+            return pd.read_csv(path, dtype=str, keep_default_na=False)
         except pd.errors.EmptyDataError:
             logger.info("[senado_cpis] empty file (treated as no data): %s", path.name)
             return pd.DataFrame()
@@ -160,7 +163,80 @@ class SenadoCpisPipeline(Pipeline):
         )
         return dict_result
 
-    def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Yield inquiry chunks first, then their dependent files in chunks."""
+        src_dir = Path(self.data_dir) / "senado_cpis"
+        inquiries_path = src_dir / "inquiries.csv"
+        if not inquiries_path.exists():
+            inquiries_path = src_dir / "cpis.csv"
+        if not inquiries_path.exists():
+            logger.warning("[senado_cpis] inquiries.csv/cpis.csv not found in %s", src_dir)
+            return
+
+        self._inquiry_date_lookup = {}
+        self._cpis_by_inquiry = {}
+        ordered_sources = [("inquiries", inquiries_path)]
+        ordered_sources.extend(
+            (kind, src_dir / filename)
+            for kind, filename in (
+                ("members", "members.csv"),
+                ("requirements", "requirements.csv"),
+                ("sessions", "sessions.csv"),
+                ("history_sources", "history_sources.csv"),
+            )
+            if (src_dir / filename).exists()
+        )
+        for kind, path in ordered_sources:
+            remaining = self.limit if self.limit else None
+            try:
+                chunks = pd.read_csv(
+                    path,
+                    dtype=str,
+                    keep_default_na=False,
+                    chunksize=self.chunk_size,
+                )
+                for chunk in chunks:
+                    if remaining is not None:
+                        if remaining <= 0:
+                            break
+                        chunk = chunk.head(remaining)
+                        remaining -= len(chunk)
+                    if not chunk.empty:
+                        yield kind, chunk
+            except pd.errors.EmptyDataError:
+                logger.info("[senado_cpis] empty file (treated as no data): %s", path.name)
+
+    def transform(
+        self, data: tuple[str, pd.DataFrame] | dict[str, pd.DataFrame],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if isinstance(data, tuple):
+            kind, chunk = data
+            if kind == "inquiries":
+                result, date_lookup = self._transform_inquiries(chunk)
+                self._inquiry_date_lookup.update(date_lookup)
+                cpis = result.get("cpis", [])
+                self._cpis_by_inquiry.update(
+                    {cpi["inquiry_id"]: cpi for cpi in cpis}
+                )
+                if not (Path(self.data_dir) / "senado_cpis" / "members.csv").exists():
+                    result.update(
+                        self._transform_members({"raw_inquiries": chunk}, cpis),
+                    )
+                return result
+            if kind == "members":
+                return self._transform_members(
+                    {"raw_members": chunk}, list(self._cpis_by_inquiry.values()),
+                )
+            if kind == "requirements":
+                return self._transform_requirements(
+                    chunk, self._inquiry_date_lookup,
+                )
+            if kind == "sessions":
+                return self._transform_sessions(
+                    chunk, self._inquiry_date_lookup,
+                ) or {}
+            return self._transform_source_documents(chunk)
+
         raw_inquiries = data.get("raw_inquiries", pd.DataFrame())
         raw = data.get("raw", pd.DataFrame())
         raw_requirements = data.get("raw_requirements", pd.DataFrame())
@@ -170,7 +246,7 @@ class SenadoCpisPipeline(Pipeline):
             raw_inquiries = raw
 
         if raw_inquiries.empty:
-            return
+            return {}
 
         dict_result, inquiry_date_lookup = self._transform_inquiries(raw_inquiries)
         dict_result.update(self._transform_members(data, dict_result["cpis"]))

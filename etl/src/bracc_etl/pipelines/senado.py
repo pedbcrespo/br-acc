@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +68,7 @@ class SenadoPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
         self._senator_lookup: dict[str, dict[str, str]] = {}
+        self._processed_expenses = 0
 
     def _load_senator_lookup(self) -> dict[str, dict[str, str]]:
         """Load senator identity lookup from parlamentares.json.
@@ -107,37 +109,48 @@ class SenadoPipeline(Pipeline):
         )
         return lookup
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield expense rows from each CEAPS CSV in bounded chunks."""
         senado_dir = Path(self.data_dir) / "senado"
-
-        # Load senator identity lookup for CPF enrichment
         self._senator_lookup = self._load_senator_lookup()
-        raw: pd.DataFrame = pd.DataFrame()
+        self._processed_expenses = 0
         csv_files = sorted(senado_dir.glob("*.csv"))
         if not csv_files:
             logger.warning("No CSV files found in %s", senado_dir)
-            return pd.DataFrame()
+            return
 
-        frames: list[pd.DataFrame] = []
-        for f in csv_files:
-            df = pd.read_csv(
-                f,
+        columns = [
+            "SENADOR", "TIPO_DESPESA", "CNPJ_CPF", "FORNECEDOR", "DATA",
+            "VALOR_REEMBOLSADO", "DOCUMENTO", "DETALHAMENTO",
+        ]
+        for path in csv_files:
+            for chunk in pd.read_csv(
+                path,
                 sep=";",
                 dtype=str,
                 encoding="latin-1",
                 keep_default_na=False,
                 skiprows=1,
-            )
-            frames.append(df)
-            logger.info("  Loaded %d rows from %s", len(df), f.name)
+                chunksize=self.chunk_size,
+                usecols=columns,
+            ):
+                if self.limit and self._processed_expenses >= self.limit:
+                    return
+                yield chunk
 
-        raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        logger.info("Total raw rows: %d", len(raw))
-        return raw
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting all expense rows."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
 
     def transform(self, raw: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         if raw.empty:
-            return
+            return {
+                "expenses": [], "suppliers": [], "gastou_rels": [],
+                "gastou_by_name_rels": [], "forneceu_rels": [],
+            }
 
         expenses: list[dict[str, Any]] = []
         suppliers_map: dict[str, dict[str, Any]] = {}
@@ -145,14 +158,19 @@ class SenadoPipeline(Pipeline):
         gastou_by_name: list[dict[str, Any]] = []
         forneceu: list[dict[str, Any]] = []
         skipped = 0
+        indexes = {name: idx for idx, name in enumerate(raw.columns)}
 
-        for _, row in raw.iterrows():
-            senator_name = normalize_name(str(row.get("SENADOR", "")))
-            expense_type = str(row.get("TIPO_DESPESA", "")).strip()
+        def value(values: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(values[index]) if index is not None else ""
 
-            supplier_doc_raw = str(row.get("CNPJ_CPF", ""))
+        for values in raw.itertuples(index=False, name=None):
+            senator_name = normalize_name(value(values, "SENADOR"))
+            expense_type = value(values, "TIPO_DESPESA").strip()
+
+            supplier_doc_raw = value(values, "CNPJ_CPF")
             supplier_digits = strip_document(supplier_doc_raw)
-            supplier_name = normalize_name(str(row.get("FORNECEDOR", "")))
+            supplier_name = normalize_name(value(values, "FORNECEDOR"))
 
             if not supplier_digits:
                 skipped += 1
@@ -167,19 +185,19 @@ class SenadoPipeline(Pipeline):
                 skipped += 1
                 continue
 
-            date = parse_date(str(row.get("DATA", "")))
-            value = _parse_brl_value(str(row.get("VALOR_REEMBOLSADO", "")))
-            documento = str(row.get("DOCUMENTO", "")).strip()
-            detalhamento = str(row.get("DETALHAMENTO", "")).strip()
+            date = parse_date(value(values, "DATA"))
+            amount = _parse_brl_value(value(values, "VALOR_REEMBOLSADO"))
+            documento = value(values, "DOCUMENTO").strip()
+            detalhamento = value(values, "DETALHAMENTO").strip()
 
-            expense_id = _make_expense_id(senator_name, date, supplier_doc, str(value))
+            expense_id = _make_expense_id(senator_name, date, supplier_doc, str(amount))
 
             expenses.append({
                 "expense_id": expense_id,
                 "senator_name": senator_name,
                 "type": expense_type,
                 "supplier_doc": supplier_doc,
-                "value": value,
+                "value": amount,
                 "date": date,
                 "description": detalhamento or expense_type,
                 "documento": documento,
@@ -220,13 +238,29 @@ class SenadoPipeline(Pipeline):
             })
 
         expenses = deduplicate_rows(expenses, ["expense_id"])
-        suppliers = list(suppliers_map.values())
-        gastou_rels = gastou
-        gastou_by_name_rels = gastou_by_name
-        forneceu_rels = forneceu
-
         if self.limit:
-            expenses = expenses[: self.limit]
+            remaining = max(0, self.limit - self._processed_expenses)
+            expenses = expenses[:remaining]
+            self._processed_expenses += len(expenses)
+
+        allowed_ids = {expense["expense_id"] for expense in expenses}
+        gastou_rels = deduplicate_rows(
+            [rel for rel in gastou if rel["target_key"] in allowed_ids],
+            ["source_key", "target_key"],
+        )
+        gastou_by_name_rels = deduplicate_rows(
+            [rel for rel in gastou_by_name if rel["target_key"] in allowed_ids],
+            ["senator_name", "target_key"],
+        )
+        forneceu_rels = deduplicate_rows(
+            [rel for rel in forneceu if rel["target_key"] in allowed_ids],
+            ["source_key", "target_key"],
+        )
+        selected_docs = {expense["supplier_doc"] for expense in expenses}
+        suppliers = [
+            supplier for supplier in suppliers_map.values()
+            if supplier.get("cnpj", supplier.get("cpf", "")) in selected_docs
+        ]
 
         logger.info(
             "Transformed: %d expenses, %d suppliers, "
@@ -273,6 +307,7 @@ class SenadoPipeline(Pipeline):
         ]
         count = loader.load_nodes("Expense", expense_nodes, key_field="expense_id")
         logger.info("Loaded %d Expense nodes", count)
+        del expense_nodes
 
         # Load/merge Company nodes for CNPJ suppliers
         company_suppliers = [s for s in suppliers if "cnpj" in s]
@@ -324,6 +359,3 @@ class SenadoPipeline(Pipeline):
             )
             count = loader.run_query(query, forneceu_rels)
             logger.info("Created %d FORNECEU relationships", count)
-
-        del self._load_senator_lookup
-    

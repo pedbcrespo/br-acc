@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +85,52 @@ class MidesPipeline(Pipeline):
             return pd.read_parquet(path)
         return pd.read_csv(path, dtype=str, keep_default_na=False)
 
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Yield bid, contract, then item chunks from CSV or Parquet sources."""
+        src_dir = Path(self.data_dir) / "mides"
+        found = False
+        for kind, stem in (
+            ("bids", "licitacao"),
+            ("contracts", "contrato"),
+            ("items", "item"),
+        ):
+            csv_path = src_dir / f"{stem}.csv"
+            parquet_path = src_dir / f"{stem}.parquet"
+            path = csv_path if csv_path.exists() else parquet_path
+            if not path.exists():
+                continue
+            found = True
+            remaining = self.limit if self.limit else None
+            if path.suffix == ".csv":
+                chunks = pd.read_csv(
+                    path, dtype=str, keep_default_na=False, chunksize=self.chunk_size,
+                )
+                for chunk in chunks:
+                    if remaining is not None:
+                        if remaining <= 0:
+                            break
+                        chunk = chunk.head(remaining)
+                        remaining -= len(chunk)
+                    if not chunk.empty:
+                        yield kind, chunk
+                continue
+
+            import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+            parquet = pq.ParquetFile(path)
+            for batch in parquet.iter_batches(batch_size=self.chunk_size):
+                chunk = batch.to_pandas().fillna("").astype(str)
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield kind, chunk
+
+        if not found:
+            logger.warning("[mides] no input files found in %s", src_dir)
+
     def extract(self) -> dict[str, pd.DataFrame]:
         src_dir = Path(self.data_dir) / "mides"
         raw_bids: pd.DataFrame = pd.DataFrame()
@@ -123,19 +170,45 @@ class MidesPipeline(Pipeline):
             "raw_items": raw_items,
         }
 
-    def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
+    def transform(
+        self, data: tuple[str, pd.DataFrame] | dict[str, pd.DataFrame],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if isinstance(data, tuple):
+            kind, chunk = data
+            if kind == "bids":
+                bids, rels = self._transform_bids(chunk)
+                return {"bids": bids, "bid_company_rels": rels}
+            if kind == "contracts":
+                contracts, company_rels, bid_rels = self._transform_contracts(chunk)
+                return {
+                    "contracts": contracts,
+                    "contract_company_rels": company_rels,
+                    "contract_bid_rels": bid_rels,
+                }
+            items, rels = self._transform_items(chunk)
+            return {"items": items, "contract_item_rels": rels}
 
         dict_result: dict[str, list[dict[str, Any]]] = {
                 "bids": [],
                 "bid_company_rels": [],
         }
 
-        dict_result["bids"], dict_result["bid_company_rels"] = self._transform_bids(data["raw_bids"])
-        dict_result["contracts"], dict_result["contract_company_rels"], dict_result["contract_bid_rels"] = self._transform_contracts(data["raw_contracts"])
-        dict_result["items"], dict_result["contract_item_rels"] = self._transform_items(data["raw_items"])
+        dict_result["bids"], dict_result["bid_company_rels"] = self._transform_bids(
+            data["raw_bids"],
+        )
+        (
+            dict_result["contracts"],
+            dict_result["contract_company_rels"],
+            dict_result["contract_bid_rels"],
+        ) = self._transform_contracts(data["raw_contracts"])
+        dict_result["items"], dict_result["contract_item_rels"] = self._transform_items(
+            data["raw_items"],
+        )
         return dict_result
 
-    def _transform_bids(self, raw_bids: pd.DataFrame) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _transform_bids(
+        self, raw_bids: pd.DataFrame,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if raw_bids.empty:
             return [], []
 
@@ -192,7 +265,9 @@ class MidesPipeline(Pipeline):
         bid_company_rels = deduplicate_rows(bid_company_rels, ["cnpj", "target_key"])
         return bids, bid_company_rels
 
-    def _transform_contracts(self, raw_contracts: pd.DataFrame) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    def _transform_contracts(
+        self, raw_contracts: pd.DataFrame,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         if raw_contracts.empty:
             return [], [], []
 
@@ -250,7 +325,9 @@ class MidesPipeline(Pipeline):
         contract_bid_rels = deduplicate_rows(contract_bid_rels, ["source_key", "target_key"])
         return contracts, contract_company_rels, contract_bid_rels
 
-    def _transform_items(self, raw_items: pd.DataFrame) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _transform_items(
+        self, raw_items: pd.DataFrame,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if raw_items.empty:
             return [], []
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -49,69 +50,75 @@ class RenunciasPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
-        self._raw: pd.DataFrame = pd.DataFrame()
-        self.waivers: list[dict[str, Any]] = []
-        self.company_rels: list[dict[str, Any]] = []
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield records from relevant Renúncias Fiscais files in chunks."""
         data_dir = Path(self.data_dir) / "renuncias"
-        frames: list[pd.DataFrame] = []
-        raw: pd.DataFrame = pd.DataFrame()
+        remaining = self.limit if self.limit else None
         # Only process RenúnciasFiscais files (have amounts); skip
         # EmpresasHabilitadas and EmpresasImunesOuIsentas (no values).
         for csv_file in sorted(data_dir.glob("*.csv")):
             fname = csv_file.name
             if ("Ren" not in fname and "ren" not in fname) or "PorBen" in fname:
                 continue
-            df = pd.read_csv(
+            for chunk in pd.read_csv(
                 csv_file,
                 dtype=str,
                 delimiter=";",
                 encoding="latin-1",
                 keep_default_na=False,
-            )
-            frames.append(df)
+                chunksize=self.chunk_size,
+            ):
+                if remaining is not None:
+                    if remaining <= 0:
+                        return
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield chunk
 
-        if frames:
-            raw = pd.concat(frames, ignore_index=True)
-        else:
-            raw = pd.DataFrame()
-
-        if self.limit:
-            raw = raw.head(self.limit)
-
-        logger.info("Extracted %d renuncias records", len(raw))
-        return raw
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting a complete DataFrame."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
     
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if data is None or data.empty:
+            return {"waivers": [], "company_rels": []}
+
         waivers: list[dict[str, Any]] = []
         company_rels: list[dict[str, Any]] = []
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
 
-        for _, row in data.iterrows():
-            cnpj_raw = str(row.get("CNPJ", "")).strip().strip('"')
+        def value(values: tuple[Any, ...], *columns: str) -> str:
+            for column in columns:
+                index = indexes.get(column)
+                if index is not None:
+                    result = str(values[index]).strip()
+                    if result:
+                        return result
+            return ""
+
+        for values in data.itertuples(index=False, name=None):
+            cnpj_raw = value(values, "CNPJ").strip('"')
             digits = strip_document(cnpj_raw)
 
             if len(digits) != 14:
                 continue
 
             cnpj_formatted = format_cnpj(cnpj_raw)
-            name = normalize_name(str(
-                row.get("Razão Social", row.get("Raz\xe3o Social", ""))
-            ))
-            tributo = str(row.get("Tributo", row.get("TRIBUTO", ""))).strip()
-            tipo = str(
-                row.get("Tipo Renúncia", row.get("Tipo Ren\xfancia", ""))
-                or row.get("Benefício Fiscal", row.get("Benef\xedcio Fiscal", ""))
-            ).strip()
-            ano = str(
-                row.get("Ano-calendário", row.get("Ano-calend\xe1rio", ""))
-                or row.get("ANO", "")
-            ).strip()
-
-            valor_raw = str(
-                row.get("Valor Renúncia Fiscal (R$)",
-                         row.get("Valor Ren\xfancia Fiscal (R$)", "0"))
+            name = normalize_name(value(values, "Razão Social", "Raz\xe3o Social"))
+            tributo = value(values, "Tributo", "TRIBUTO")
+            tipo = value(
+                values,
+                "Tipo Renúncia", "Tipo Ren\xfancia", "Benefício Fiscal", "Benef\xedcio Fiscal",
             )
+            ano = value(values, "Ano-calendário", "Ano-calend\xe1rio", "ANO")
+            valor_raw = value(
+                values, "Valor Renúncia Fiscal (R$)", "Valor Ren\xfancia Fiscal (R$)",
+            ) or "0"
             amount = _parse_brl(valor_raw)
             if amount is None or amount <= 0:
                 continue
@@ -137,7 +144,7 @@ class RenunciasPipeline(Pipeline):
             })
 
         waivers = deduplicate_rows(waivers, ["waiver_id"])
-        company_rels = company_rels
+        company_rels = deduplicate_rows(company_rels, ["cnpj", "waiver_id"])
         logger.info(
             "Transformed %d waivers, %d company links",
             len(waivers),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -84,7 +85,8 @@ class OpenSanctionsPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> list[dict[str, Any]]:
+    def iter_extract(self) -> Iterator[list[dict[str, Any]]]:
+        """Yield JSONL entities in bounded batches."""
         data_dir = Path(self.data_dir) / "opensanctions"
         ftm_path = data_dir / "entities.ftm.json"
 
@@ -92,22 +94,33 @@ class OpenSanctionsPipeline(Pipeline):
             logger.warning("[opensanctions] entities.ftm.json not found at %s", ftm_path)
             return
 
-        entities: list[dict[str, Any]] = []
-        raw_entities: list[dict[str, Any]] = []
+        batch: list[dict[str, Any]] = []
+        total = 0
         with open(ftm_path, encoding="utf-8") as f:
-            for line in f:
+            for line_number, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     entity = json.loads(line)
-                    entities.append(entity)
                 except json.JSONDecodeError:
+                    logger.debug("[opensanctions] Skipping invalid JSONL line %d", line_number)
                     continue
+                if self.limit and total >= self.limit:
+                    break
+                batch.append(entity)
+                total += 1
+                if len(batch) >= self.chunk_size:
+                    yield batch
+                    batch = []
+        if batch:
+            yield batch
 
-        raw_entities = entities
-        logger.info("[opensanctions] Extracted %d raw entities", len(raw_entities))
-        return raw_entities
+        logger.info("[opensanctions] Extracted %d raw entities", total)
+
+    def extract(self) -> list[dict[str, Any]]:
+        """Compatibility extraction for callers requesting all entities."""
+        return [entity for batch in self.iter_extract() for entity in batch]
 
     def _transform_peps(self, raw_entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Filter and transform Brazilian-connected PEP entities."""
@@ -171,7 +184,9 @@ class OpenSanctionsPipeline(Pipeline):
         return rels
 
     def transform(self, data: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-        global_peps: list[dict[str, Any]] = deduplicate_rows(self._transform_peps(data), ["pep_id"])
+        global_peps = deduplicate_rows(
+            self._transform_peps(data), ["pep_id"],
+        )
         pep_match_rels: list[dict[str, Any]] = self._build_cpf_match_rels(global_peps)
 
         logger.info(

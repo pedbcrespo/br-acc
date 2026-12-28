@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +42,8 @@ class PgfnPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._seen_inscricoes: sqlite3.Connection | None = None
+        self._processed_finances = 0
 
     def _parse_value(self, value: str) -> float:
         """Parse numeric value (may use comma as decimal sep)."""
@@ -64,80 +68,137 @@ class PgfnPipeline(Pipeline):
         logger.info("[pgfn] Found %d CSV files to process", len(csv_files))
         return csv_files
 
-    def transform(self, csv_files: list[Path]) -> dict[str, list[dict[str, Any]]]:
+    def iter_extract(self) -> Iterator[tuple[Path, pd.DataFrame]]:
+        """Yield bounded source chunks while tracking seen inscription IDs on disk."""
+        files = self.extract()
+        if not files:
+            return
+
+        self._processed_finances = 0
+        connection = sqlite3.connect("")
+        self._seen_inscricoes = connection
+        try:
+            connection.execute(
+                "CREATE TABLE seen_inscricoes (inscricao TEXT PRIMARY KEY)",
+            )
+            columns = [
+                "TIPO_PESSOA", "TIPO_DEVEDOR", "CPF_CNPJ", "NUMERO_INSCRICAO",
+                "VALOR_CONSOLIDADO", "DATA_INSCRICAO", "NOME_DEVEDOR",
+                "SITUACAO_INSCRICAO", "RECEITA_PRINCIPAL", "INDICADOR_AJUIZADO",
+            ]
+            for path in files:
+                for chunk in pd.read_csv(
+                    path,
+                    dtype=str,
+                    delimiter=";",
+                    encoding="latin-1",
+                    keep_default_na=False,
+                    chunksize=self.chunk_size,
+                    usecols=columns,
+                ):
+                    if self.limit and self._processed_finances >= self.limit:
+                        return
+                    yield path, chunk
+        finally:
+            connection.close()
+            self._seen_inscricoes = None
+
+    def transform(
+        self, data: tuple[Path, pd.DataFrame] | list[Path],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if isinstance(data, tuple):
+            path, chunk = data
+            logger.debug("[pgfn] Transforming chunk from %s", path.name)
+            return self._transform_chunk(chunk)
+
+        # Compatibility path for direct callers passing the original file list.
+        connection = sqlite3.connect("")
+        previous_seen = self._seen_inscricoes
+        previous_count = self._processed_finances
+        self._seen_inscricoes = connection
+        self._processed_finances = 0
+        connection.execute("CREATE TABLE seen_inscricoes (inscricao TEXT PRIMARY KEY)")
+        result = {"finances": [], "relationships": []}
+        try:
+            for path in data:
+                for chunk in pd.read_csv(
+                    path,
+                    dtype=str,
+                    delimiter=";",
+                    encoding="latin-1",
+                    keep_default_na=False,
+                    chunksize=self.chunk_size,
+                ):
+                    transformed = self._transform_chunk(chunk)
+                    result["finances"].extend(transformed["finances"])
+                    result["relationships"].extend(transformed["relationships"])
+            return result
+        finally:
+            connection.close()
+            self._seen_inscricoes = previous_seen
+            self._processed_finances = previous_count
+
+    def _transform_chunk(self, chunk: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
         finances: list[dict[str, Any]] = []
         relationships: list[dict[str, Any]] = []
-        dict_result: dict[str, list[dict[str, Any]]] = {}
+        if self.limit and self._processed_finances >= self.limit:
+            return {"finances": finances, "relationships": relationships}
+
         skipped_pf = 0
         skipped_corresponsavel = 0
         skipped_bad_cnpj = 0
-        seen_inscricoes: set[str] = set()
+        mask_pj = chunk["TIPO_PESSOA"].str.contains("jur", case=False, na=False)
+        mask_principal = chunk["TIPO_DEVEDOR"] == "PRINCIPAL"
+        skipped_pf += int((~mask_pj).sum())
+        skipped_corresponsavel += int((mask_pj & ~mask_principal).sum())
+        filtered = chunk.loc[mask_pj & mask_principal]
 
-        for csv_file in csv_files:
-            logger.info("[pgfn] Processing %s", csv_file.name)
+        for row in filtered.itertuples(index=False):
+            cnpj_raw = str(getattr(row, "CPF_CNPJ")).strip()
+            digits = strip_document(cnpj_raw)
+            if len(digits) != 14:
+                skipped_bad_cnpj += 1
+                continue
 
-            for chunk in pd.read_csv(
-                csv_file,
-                dtype=str,
-                delimiter=";",
-                encoding="latin-1",
-                keep_default_na=False,
-                chunksize=self.chunk_size,
-            ):
-                # Filter to company principal debtors using vectorized ops
-                mask_pj = chunk["TIPO_PESSOA"].str.contains("jur", case=False, na=False)
-                mask_principal = chunk["TIPO_DEVEDOR"] == "PRINCIPAL"
-                skipped_pf += int((~mask_pj).sum())
-                skipped_corresponsavel += int((mask_pj & ~mask_principal).sum())
+            inscricao = str(getattr(row, "NUMERO_INSCRICAO")).strip()
+            if not inscricao:
+                continue
+            if self._seen_inscricoes is not None:
+                cursor = self._seen_inscricoes.execute(
+                    "INSERT OR IGNORE INTO seen_inscricoes VALUES (?)", (inscricao,),
+                )
+                if cursor.rowcount == 0:
+                    continue
 
-                filtered = chunk[mask_pj & mask_principal]
+            cnpj_formatted = format_cnpj(cnpj_raw)
+            finance_id = f"pgfn_{inscricao}"
+            valor = self._parse_value(str(getattr(row, "VALOR_CONSOLIDADO")))
+            date = parse_date(str(getattr(row, "DATA_INSCRICAO")))
+            nome = normalize_name(str(getattr(row, "NOME_DEVEDOR")))
+            situacao = str(getattr(row, "SITUACAO_INSCRICAO")).strip()
+            receita = str(getattr(row, "RECEITA_PRINCIPAL")).strip()
+            ajuizado = str(getattr(row, "INDICADOR_AJUIZADO")).strip()
 
-                for _, row in filtered.iterrows():
-                    cnpj_raw = str(row["CPF_CNPJ"]).strip()
-                    digits = strip_document(cnpj_raw)
-                    if len(digits) != 14:
-                        skipped_bad_cnpj += 1
-                        continue
-
-                    inscricao = str(row["NUMERO_INSCRICAO"]).strip()
-                    if not inscricao or inscricao in seen_inscricoes:
-                        continue
-                    seen_inscricoes.add(inscricao)
-
-                    cnpj_formatted = format_cnpj(cnpj_raw)
-                    finance_id = f"pgfn_{inscricao}"
-                    valor = self._parse_value(str(row["VALOR_CONSOLIDADO"]))
-                    date = parse_date(str(row["DATA_INSCRICAO"]))
-                    nome = normalize_name(str(row["NOME_DEVEDOR"]))
-                    situacao = str(row["SITUACAO_INSCRICAO"]).strip()
-                    receita = str(row["RECEITA_PRINCIPAL"]).strip()
-                    ajuizado = str(row["INDICADOR_AJUIZADO"]).strip()
-
-                    finances.append({
-                        "finance_id": finance_id,
-                        "type": "divida_ativa",
-                        "inscription_number": inscricao,
-                        "value": valor,
-                        "date": date,
-                        "situation": situacao,
-                        "revenue_type": receita,
-                        "court_action": ajuizado,
-                        "source": "pgfn",
-                    })
-
-                    relationships.append({
-                        "source_key": cnpj_formatted,
-                        "target_key": finance_id,
-                        "value": valor,
-                        "date": date,
-                        "company_name": nome,
-                    })
-
-                    if self.limit and len(finances) >= self.limit:
-                        break
-                if self.limit and len(finances) >= self.limit:
-                    break
-            if self.limit and len(finances) >= self.limit:
+            finances.append({
+                "finance_id": finance_id,
+                "type": "divida_ativa",
+                "inscription_number": inscricao,
+                "value": valor,
+                "date": date,
+                "situation": situacao,
+                "revenue_type": receita,
+                "court_action": ajuizado,
+                "source": "pgfn",
+            })
+            relationships.append({
+                "source_key": cnpj_formatted,
+                "target_key": finance_id,
+                "value": valor,
+                "date": date,
+                "company_name": nome,
+            })
+            self._processed_finances += 1
+            if self.limit and self._processed_finances >= self.limit:
                 break
 
         dict_result = {
