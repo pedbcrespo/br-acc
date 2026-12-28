@@ -85,8 +85,8 @@ docker compose up -d --build
 # Load deterministic demo seed
 bash infra/scripts/seed-dev.sh
 
-# Include ETL service when needed
-docker compose --profile etl up -d --build
+# Run one ETL pipeline in a temporary container (example: BCB)
+docker compose --profile etl run --build --rm etl uv --project /workspace/etl run bracc-etl run --source bcb --neo4j-uri bolt://neo4j:7687 --neo4j-password changeme --data-dir /workspace/data
 
 # Stop stack
 docker compose down
@@ -101,11 +101,17 @@ make bootstrap-all-noninteractive
 make bootstrap-all-report
 ```
 
+The ETL command above runs only the selected pipeline. Replace `bcb` with a source listed by `bracc-etl sources`, replace `changeme` with the `NEO4J_PASSWORD` configured in `.env`, and make sure that source's input files exist under `data/`. The ETL container is removed when the command finishes; Neo4j remains running.
+
+`docker compose --profile etl up -d --build` only starts the ETL service container. It does not start a pipeline; use `docker compose --profile etl run --rm etl ...` to pass a command to it.
+
 `make bootstrap-all` is intentionally heavy:
 - full historical default ingestion target
 - can take hours (or longer) depending on source availability
 - requires substantial disk, memory, and network bandwidth
 - continues on errors and writes auditable per-source status summary under `audit-results/bootstrap-all/`
+
+`make bootstrap-all-noninteractive` passes `--yes-reset` and clears the local Neo4j graph before ingestion. Use it only when resetting that graph is intended. The `make` targets require GNU Make and the shell/Python tooling described in the [bootstrap guide](docs/bootstrap_all.md).
 
 Detailed guide: [`docs/bootstrap_all.md`](docs/bootstrap_all.md)
 

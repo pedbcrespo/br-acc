@@ -77,6 +77,9 @@ As mesmas URLs de verificacao valem. Para um grafo demo pronto com dados de seed
 ## Fluxo Em Um Comando
 
 ```bash
+# Executar um pipeline ETL em um container temporario (exemplo: BCB)
+docker compose --profile etl run --build --rm etl uv --project /workspace/etl run bracc-etl run --source bcb --neo4j-uri bolt://neo4j:7687 --neo4j-password changeme --data-dir /workspace/data
+
 # Fluxo demo local (recomendado para primeira execucao)
 make bootstrap-demo
 
@@ -90,11 +93,17 @@ make bootstrap-all-noninteractive
 make bootstrap-all-report
 ```
 
+O comando ETL acima executa somente a fonte selecionada. Troque `bcb` por uma fonte listada em `bracc-etl sources`, substitua `changeme` pelo valor de `NEO4J_PASSWORD` configurado em `.env` e confirme que os arquivos de entrada dessa fonte estao em `data/`. O container temporario do ETL e removido ao terminar; o Neo4j continua rodando.
+
+`docker compose --profile etl up -d --build` apenas inicia o container do servico ETL; nao executa um pipeline. Para passar um comando ao ETL, use `docker compose --profile etl run --rm etl ...`.
+
 `make bootstrap-all` e propositalmente pesado:
 - alvo padrao de ingestao historica completa
 - pode levar horas (ou mais), dependendo das fontes externas
 - exige disco, memoria e banda de rede significativos
 - continua em caso de erro e grava resumo auditavel por fonte em `audit-results/bootstrap-all/`
+
+`make bootstrap-all-noninteractive` usa `--yes-reset` e limpa o grafo Neo4j local antes da ingestao. Use esse comando somente quando quiser apagar os dados atuais do grafo. Os alvos `make` requerem GNU Make e as ferramentas de shell/Python descritas no [guia de bootstrap](../bootstrap_all.md).
 
 Guia detalhado: [`docs/bootstrap_all.md`](../bootstrap_all.md)
 
