@@ -129,7 +129,7 @@ class TestWorldBankLoad:
                 "source_list": "WORLD_BANK",
             }
         ]
-        p.load()
+        p.load({"sanctions": p.sanctions})
         loader = p.driver  # type: ignore[attr-defined]
         # Check Neo4jBatchLoader was used
         assert loader is not None
@@ -137,4 +137,4 @@ class TestWorldBankLoad:
     def test_load_skips_when_empty(self) -> None:
         p = WorldBankPipeline(driver=MagicMock())
         p.sanctions = []
-        p.load()  # Should not raise
+        p.load({"sanctions": []})  # Should not raise

@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pandas as pd
+
 from bracc_etl.pipelines.tcu import TcuPipeline
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -16,18 +18,18 @@ def _make_pipeline() -> TcuPipeline:
 def _load_fixtures(pipeline: TcuPipeline) -> None:
     """Read all 4 fixture CSVs into the pipeline's internal DataFrames."""
     tcu_dir = FIXTURES / "tcu"
-    pipeline._raw_inabilitados = pipeline._read_csv(
+    pipeline._raw_inabilitados = pd.concat(list(pipeline._read_csv(
         tcu_dir / "inabilitados-funcao-publica.csv"
-    )
-    pipeline._raw_inidoneos = pipeline._read_csv(
+    )), ignore_index=False)
+    pipeline._raw_inidoneos = pd.concat(list(pipeline._read_csv(
         tcu_dir / "licitantes-inidoneos.csv"
-    )
-    pipeline._raw_irregulares = pipeline._read_csv(
+    )), ignore_index=False)
+    pipeline._raw_irregulares = pd.concat(list(pipeline._read_csv(
         tcu_dir / "resp-contas-julgadas-irregulares.csv"
-    )
-    pipeline._raw_irregulares_eleitorais = pipeline._read_csv(
+    )), ignore_index=False)
+    pipeline._raw_irregulares_eleitorais = pd.concat(list(pipeline._read_csv(
         tcu_dir / "resp-contas-julgadas-irreg-implicacao-eleitoral.csv"
-    )
+    )), ignore_index=False)
 
 
 def test_pipeline_name_and_source_id() -> None:

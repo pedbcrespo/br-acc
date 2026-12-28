@@ -230,13 +230,18 @@ class TestViagensTransform:
         assert "UNIVERSIDADE FEDERAL DO RIO DE JANEIRO" in agencies
         assert "RECEITA FEDERAL" in agencies
 
-    def test_limit_respected(self) -> None:
-        pipeline = _make_pipeline()
-        pipeline.limit = 2
-        _load_fixture_data(pipeline)
-        pipeline.transform()
+    def test_limit_respected(self, tmp_path: Path) -> None:
+        viagens_dir = tmp_path / "viagens"
+        viagens_dir.mkdir()
+        fixture = FIXTURES / "viagens" / "viagens.csv"
+        (viagens_dir / fixture.name).write_bytes(fixture.read_bytes())
+        pipeline = ViagensPipeline(
+            driver=MagicMock(), data_dir=str(tmp_path), limit=2, chunk_size=1
+        )
 
-        assert len(pipeline.travels) <= 2
+        chunks = list(pipeline.iter_extract())
+
+        assert sum(len(chunk) for chunk in chunks) == 2
 
     def test_deduplicates_by_travel_id(self) -> None:
         pipeline = _make_pipeline()
@@ -351,7 +356,7 @@ class TestViagensLoad:
         pipeline = _make_pipeline()
         pipeline.travels = []
         pipeline.person_rels = []
-        pipeline.load()
+        pipeline.load({"travels": [], "person_rels": []})
 
         session_mock = pipeline.driver.session.return_value.__enter__.return_value
         assert session_mock.run.call_count == 0

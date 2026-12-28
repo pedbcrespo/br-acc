@@ -174,13 +174,18 @@ class TestCamaraTransform:
 
         assert len(pipeline.forneceu_rels) == 8
 
-    def test_limit_truncates(self) -> None:
-        pipeline = _make_pipeline()
-        pipeline.limit = 3
-        _load_fixture_data(pipeline)
-        pipeline.transform()
+    def test_limit_truncates(self, tmp_path: Path) -> None:
+        fixture = FIXTURES / "camara_ceap.csv"
+        data_dir = tmp_path
+        camara_dir = data_dir / "camara"
+        camara_dir.mkdir(parents=True, exist_ok=True)
+        (camara_dir / "ceap.csv").write_bytes(fixture.read_bytes())
 
-        assert len(pipeline.expenses) <= 3
+        pipeline = CamaraPipeline(
+            driver=MagicMock(), data_dir=str(data_dir), limit=3, chunk_size=2
+        )
+        chunks = list(pipeline.iter_extract())
+        assert sum(len(chunk) for chunk in chunks) == 3
 
     def test_empty_dataframe_skips(self) -> None:
         pipeline = _make_pipeline()

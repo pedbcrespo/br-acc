@@ -114,7 +114,10 @@ class TestLoad:
     def test_load_creates_nodes_and_rels(self, pipeline: SiconfiPipeline) -> None:
         pipeline.extract()
         pipeline.transform()
-        pipeline.load()
+        pipeline.load({
+            "finances": pipeline.finances,
+            "municipality_rels": pipeline.municipality_rels,
+        })
         session = pipeline.driver.session.return_value.__enter__.return_value
         assert session.run.called
 
@@ -144,7 +147,10 @@ class TestLoad:
                 "municipality": "SAO PAULO",
             }
         ]
-        pipeline.load()
+        pipeline.load({
+            "finances": pipeline.finances,
+            "municipality_rels": pipeline.municipality_rels,
+        })
         session = pipeline.driver.session.return_value.__enter__.return_value
         assert session.run.called
 

@@ -220,7 +220,7 @@ def test_load_empty_pipeline_no_calls() -> None:
     pipeline.sanctions = []
     pipeline.person_rels = []
     pipeline.company_rels = []
-    pipeline.load()
+    pipeline.load({"sanctions": [], "person_rels": [], "company_rels": []})
 
     driver = pipeline.driver
     session = driver.session.return_value.__enter__.return_value

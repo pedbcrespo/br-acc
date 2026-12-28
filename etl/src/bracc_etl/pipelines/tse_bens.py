@@ -116,26 +116,26 @@ class TseBensPipeline(Pipeline):
         person_rels: list[dict[str, Any]] = []
         indexes = {name: idx for idx, name in enumerate(raw.columns)}
 
-        def value(row: tuple[Any, ...], column: str) -> str:
+        def get_value(row: tuple[Any, ...], column: str) -> str:
             index = indexes.get(column)
             return str(row[index]) if index is not None else ""
 
         for row in raw.itertuples(index=False, name=None):
-            cpf_raw = value(row, "cpf")
+            cpf_raw = get_value(row, "cpf")
             digits = strip_document(cpf_raw)
 
             if len(digits) != 11:
                 continue
 
             cpf_formatted = format_cpf(cpf_raw)
-            nome = normalize_name(value(row, "nome_candidato"))
-            year = value(row, "ano").strip()
-            asset_type = value(row, "tipo_bem").strip()
-            description = value(row, "descricao_bem").strip()
-            value_raw = value(row, "valor_bem")
-            value = _parse_value(value_raw)
-            uf = value(row, "sigla_uf").strip()
-            partido = value(row, "sigla_partido").strip()
+            nome = normalize_name(get_value(row, "nome_candidato"))
+            year = get_value(row, "ano").strip()
+            asset_type = get_value(row, "tipo_bem").strip()
+            description = get_value(row, "descricao_bem").strip()
+            value_raw = get_value(row, "valor_bem")
+            asset_value = _parse_value(value_raw)
+            uf = get_value(row, "sigla_uf").strip()
+            partido = get_value(row, "sigla_partido").strip()
 
             asset_id = _make_asset_id(digits, year, asset_type, value_raw.strip(), description)
 
@@ -145,7 +145,7 @@ class TseBensPipeline(Pipeline):
                 "candidate_name": nome,
                 "asset_type": asset_type,
                 "asset_description": description,
-                "asset_value": value,
+                "asset_value": asset_value,
                 "election_year": int(year) if year.isdigit() else 0,
                 "uf": uf,
                 "partido": partido,

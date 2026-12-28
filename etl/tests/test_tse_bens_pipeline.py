@@ -355,7 +355,7 @@ class TestTseBensLoad:
         pipeline = _make_pipeline()
         pipeline.assets = []
         pipeline.person_rels = []
-        pipeline.load()
+        pipeline.load({"assets": [], "person_rels": []})
         # No assertions needed beyond not raising
 
 

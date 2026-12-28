@@ -238,7 +238,7 @@ class TestTseFiliadosLoad:
         pipeline = _make_pipeline()
         pipeline.memberships = []
         pipeline.person_rels = []
-        pipeline.load()
+        pipeline.load({"memberships": [], "person_rels": []})
 
         session_mock = pipeline.driver.session.return_value.__enter__.return_value
         assert session_mock.run.call_count == 0

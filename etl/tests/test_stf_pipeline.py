@@ -67,9 +67,8 @@ class TestStfTransform:
         _load_fixture_data(pipeline)
         pipeline.transform()
 
-        # 5 rows total, 1 has empty rapporteur -> 4 rels (before dedup)
-        # But ADI 6341 2020 produces 2 rels with same source/target
-        assert len(pipeline.rapporteur_rels) == 4
+        # Duplicate source/target relations are deduplicated by the transform.
+        assert len(pipeline.rapporteur_rels) == 3
 
     def test_normalizes_rapporteur_name(self) -> None:
         pipeline = _make_pipeline()
