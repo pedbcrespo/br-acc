@@ -1,22 +1,18 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
 from bracc_etl.base import Pipeline
+from bracc_etl.loader import Neo4jBatchLoader
+from bracc_etl.transforms import format_cnpj, normalize_name, strip_document
 
 if TYPE_CHECKING:
     from neo4j import Driver
-from bracc_etl.loader import Neo4jBatchLoader
-from bracc_etl.transforms import (
-    deduplicate_rows,
-    format_cnpj,
-    normalize_name,
-    strip_document,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -36,124 +32,155 @@ class BndesPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def _parse_value(self, value: str) -> float:
+    @staticmethod
+    def _parse_value(value: str) -> float:
         """Parse Brazilian numeric format (1.234.567,89) to float."""
-        if not value or not value.strip():
+        value = value.strip()
+        if not value:
             return 0.0
-        cleaned = value.strip().replace(".", "").replace(",", ".")
+        cleaned = value.replace(".", "").replace(",", ".")
         try:
             return float(cleaned)
         except ValueError:
             return 0.0
 
     def extract(self) -> pd.io.parsers.TextFileReader | pd.DataFrame:
-        bndes_dir = Path(self.data_dir) / "bndes"
-        if not bndes_dir.exists():
-            logger.warning("[%s] Data directory not found: %s", self.name, bndes_dir)
-            return
-        csv_path = bndes_dir / "operacoes-nao-automaticas.csv"
-        if not csv_path.exists():
+        """Open the BNDES CSV with bounded chunk reads."""
+        csv_path = Path(self.data_dir) / "bndes" / "operacoes-nao-automaticas.csv"
+        if not csv_path.is_file():
             logger.warning("[%s] CSV file not found: %s", self.name, csv_path)
+            return pd.DataFrame()
+
+        read_options: dict[str, Any] = {
+            "dtype": str,
+            "sep": ";",
+            "encoding": "latin-1",
+            "keep_default_na": False,
+            "chunksize": self.chunk_size,
+        }
+        if self.limit is not None:
+            read_options["nrows"] = self.limit
+
+        return pd.read_csv(csv_path, **read_options)
+
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield and close CSV chunks one at a time."""
+        extracted = self.extract()
+        if isinstance(extracted, pd.DataFrame):
+            if not extracted.empty:
+                yield extracted
             return
-        raw = pd.read_csv(
-            csv_path,
-            dtype=str,
-            delimiter=";",
-            encoding="latin-1",
-            keep_default_na=False,
-            chunksize=self.chunk_size
-        )
-        logger.info("[bndes] Extracted %d rows from non-automatic operations", len(raw))
-        return raw
 
-    def transform(self, data) -> pd.DataFrame | list[Any] | dict[str, Any]:
-        finances: list[dict[str, Any]] = []
-        relationships: list[dict[str, Any]] = []
+        try:
+            yield from extracted
+        finally:
+            extracted.close()
 
-        for _, row in data.iterrows():
-            cnpj_raw = str(row.get("cnpj", "")).strip()
+    def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        """Transform one chunk without constructing row dictionaries first."""
+        self.rows_in += len(data)
+        column_indexes = {str(name): index for index, name in enumerate(data.columns)}
+
+        def value(row: tuple[Any, ...], column: str) -> str:
+            index = column_indexes.get(column)
+            return str(row[index]) if index is not None else ""
+
+        finances_by_id: dict[str, dict[str, Any]] = {}
+        relationships_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for row in data.itertuples(index=False, name=None):
+            cnpj_raw = value(row, "cnpj").strip()
             digits = strip_document(cnpj_raw)
             if len(digits) != 14:
                 continue
 
-            cnpj_formatted = format_cnpj(cnpj_raw)
-            contrato = str(row.get("numero_do_contrato", "")).strip()
-            if not contrato:
+            contract = value(row, "numero_do_contrato").strip()
+            if not contract:
                 continue
 
-            finance_id = f"bndes_{contrato}"
-            valor_contratado = self._parse_value(str(row.get("valor_contratado_reais", "")))
-            valor_desembolsado = self._parse_value(str(row.get("valor_desembolsado_reais", "")))
-            date = str(row.get("data_da_contratacao", "")).strip()
-            description = str(row.get("descricao_do_projeto", "")).strip()
-            cliente = normalize_name(str(row.get("cliente", "")))
-            produto = str(row.get("produto", "")).strip()
-            juros = str(row.get("juros", "")).strip()
-            uf = str(row.get("uf", "")).strip()
-            municipio = str(row.get("municipio", "")).strip()
-            setor = str(row.get("setor_bndes", "")).strip()
-            porte = str(row.get("porte_do_cliente", "")).strip()
-            situacao = str(row.get("situacao_do_contrato", "")).strip()
+            cnpj_formatted = format_cnpj(cnpj_raw)
+            finance_id = f"bndes_{contract}"
+            value_contracted = self._parse_value(value(row, "valor_contratado_reais"))
+            value_disbursed = self._parse_value(value(row, "valor_desembolsado_reais"))
+            date = value(row, "data_da_contratacao").strip()
+            client_name = normalize_name(value(row, "cliente"))
 
-            finances.append({
-                "finance_id": finance_id,
-                "type": "bndes_loan",
-                "contract_number": contrato,
-                "value": valor_desembolsado or valor_contratado,
-                "value_contracted": valor_contratado,
-                "value_disbursed": valor_desembolsado,
-                "date": date,
-                "description": description,
-                "product": produto,
-                "rate": juros,
-                "uf": uf,
-                "municipio": municipio,
-                "sector": setor,
-                "client_size": porte,
-                "status": situacao,
-                "source": "bndes",
-            })
+            finances_by_id.setdefault(
+                finance_id,
+                {
+                    "finance_id": finance_id,
+                    "type": "bndes_loan",
+                    "contract_number": contract,
+                    "value": value_disbursed or value_contracted,
+                    "value_contracted": value_contracted,
+                    "value_disbursed": value_disbursed,
+                    "date": date,
+                    "description": value(row, "descricao_do_projeto").strip(),
+                    "product": value(row, "produto").strip(),
+                    "rate": value(row, "juros").strip(),
+                    "uf": value(row, "uf").strip(),
+                    "municipio": value(row, "municipio").strip(),
+                    "sector": value(row, "setor_bndes").strip(),
+                    "client_size": value(row, "porte_do_cliente").strip(),
+                    "status": value(row, "situacao_do_contrato").strip(),
+                    "source": "bndes",
+                },
+            )
 
-            relationships.append({
-                "source_key": cnpj_formatted,
-                "target_key": finance_id,
-                "value_contracted": valor_contratado,
-                "value_disbursed": valor_desembolsado,
-                "rate": juros,
-                "date": date,
-                "client_name": cliente,
-            })
+            pair = (cnpj_formatted, finance_id)
+            relationships_by_pair.setdefault(
+                pair,
+                {
+                    "source_key": cnpj_formatted,
+                    "target_key": finance_id,
+                    "value_contracted": value_contracted,
+                    "value_disbursed": value_disbursed,
+                    "rate": value(row, "juros").strip(),
+                    "date": date,
+                    "client_name": client_name,
+                },
+            )
 
-        dict_finances_relationships = {
-            "finances": deduplicate_rows(finances, ["finance_id"]),
-            "relationships": relationships
-        }
+        finances = list(finances_by_id.values())
+        relationships = list(relationships_by_pair.values())
         logger.info(
-            "[bndes] Transformed %d Finance nodes, %d relationships",
-            len(dict_finances_relationships["finances"]),
-            len(dict_finances_relationships["relationships"]),
+            "[bndes] Transformed %d input rows into %d Finance nodes and %d relationships",
+            len(data),
+            len(finances),
+            len(relationships),
         )
-        return dict_finances_relationships
+        return {"finances": finances, "relationships": relationships}
 
-    def load(self, data) -> None:
+    def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
+        """Load one chunk of finance nodes and company relationships."""
         loader = Neo4jBatchLoader(self.driver)
+        finances = data.get("finances", [])
+        relationships = data.get("relationships", [])
 
-        if data["finances"]:
-            loaded = loader.load_nodes("Finance", data["finances"], key_field="finance_id")
+        if finances:
+            loaded = loader.load_nodes("Finance", finances, key_field="finance_id")
+            self.rows_loaded += loaded
             logger.info("[bndes] Loaded %d Finance nodes", loaded)
 
-        if data["relationships"]:
-            query = (
-                "UNWIND $rows AS row "
-                "MERGE (c:Company {cnpj: row.source_key}) "
-                "ON CREATE SET c.razao_social = row.client_name, c.name = row.client_name "
-                "WITH c, row "
-                "MATCH (f:Finance {finance_id: row.target_key}) "
-                "MERGE (c)-[r:RECEBEU_EMPRESTIMO]->(f) "
-                "SET r.value_contracted = row.value_contracted, "
-                "    r.value_disbursed = row.value_disbursed, "
-                "    r.rate = row.rate, "
-                "    r.date = row.date"
-            )
-            loaded = loader.run_query_with_retry(query, data["relationships"], batch_size=500)
-            logger.info("[bndes] Loaded %d RECEBEU_EMPRESTIMO relationships", loaded)
+        if not relationships:
+            return
+
+        query = (
+            "UNWIND $rows AS row "
+            "MERGE (c:Company {cnpj: row.source_key}) "
+            "ON CREATE SET c.razao_social = row.client_name, c.name = row.client_name "
+            "WITH c, row "
+            "MATCH (f:Finance {finance_id: row.target_key}) "
+            "MERGE (c)-[r:RECEBEU_EMPRESTIMO]->(f) "
+            "SET r.value_contracted = row.value_contracted, "
+            "    r.value_disbursed = row.value_disbursed, "
+            "    r.rate = row.rate, "
+            "    r.date = row.date"
+        )
+        loaded = loader.run_query_with_retry(
+            query,
+            relationships,
+            batch_size=min(2_000, len(relationships)),
+        )
+        self.rows_loaded += loaded
+        logger.info("[bndes] Loaded %d RECEBEU_EMPRESTIMO relationships", loaded)

@@ -232,14 +232,15 @@ class CNPJPipeline(Pipeline):
         """Load reference lookup tables (naturezas, qualificacoes, etc.)."""
         ref_dir = Path(self.data_dir) / "cnpj" / "reference"
         if not ref_dir.exists():
+            self._reference_tables = {}
             return {}
-        table_reference = {}
+        table_reference: dict[str, dict[str, str]] = {}
         for table_name in REFERENCE_TABLES:
             files = list(ref_dir.glob(f"*{table_name}*"))
             if not files:
                 continue
             try:
-                df = pd.read_csv(
+                chunks = pd.read_csv(
                     files[0],
                     sep=";",
                     encoding="latin-1",
@@ -249,11 +250,14 @@ class CNPJPipeline(Pipeline):
                     keep_default_na=False,
                     chunksize=self.chunk_size,
                 )
-                lookup = dict(zip(df["codigo"], df["descricao"], strict=False))
+                lookup: dict[str, str] = {}
+                for chunk in chunks:
+                    lookup.update(zip(chunk["codigo"], chunk["descricao"], strict=False))
                 table_reference[table_name.lower()] = lookup
                 logger.info("Loaded reference table %s: %d entries", table_name, len(lookup))
             except Exception:
                 logger.warning("Could not load reference table %s", table_name)
+        self._reference_tables = table_reference
         return table_reference
 
     def _resolve_reference(self, table: str, code: str) -> str:
@@ -352,7 +356,7 @@ class CNPJPipeline(Pipeline):
         3. Simple CSV: header-based CSVs with our own column names (dev/test)
         """
         # Load reference tables if available
-        table_references = self._load_reference_tables()
+        self._load_reference_tables()
 
         raw_empresas: pd.DataFrame = pd.DataFrame()
         raw_socios: pd.DataFrame = pd.DataFrame()
@@ -475,25 +479,18 @@ class CNPJPipeline(Pipeline):
 
     def _build_estab_lookup(self, df: pd.DataFrame) -> dict[str, tuple[str, str, str, str]]:
         """Add estabelecimentos rows to estab_lookup (vectorized prep, zip on deduped)."""
-        df = df.copy()
-        df["basico"] = df["cnpj_basico"].astype(str).str.zfill(8)
-        df["ordem"] = df["cnpj_ordem"].astype(str).str.zfill(4)
-        df["dv"] = df["cnpj_dv"].astype(str).str.zfill(2)
-        df["cnpj_raw"] = df["basico"] + df["ordem"] + df["dv"]
-        # Skip already-seen basico keys, then dedup within chunk
-        mask = ~df["basico"].isin(self._estab_lookup)
-        df = df.loc[mask].drop_duplicates(subset="basico", keep="first")
-        if df.empty:
-            return self._estab_lookup
-        for basico, cnpj_raw, cnae, uf, mun in zip(
-            df["basico"],
-            df["cnpj_raw"],
-            df["cnae_principal"].astype(str),
-            df["uf"].astype(str),
-            df["municipio"].astype(str),
-            strict=False,
-        ):
-            self._estab_lookup[basico] = (format_cnpj(cnpj_raw), cnae, uf, mun)
+        # Only the first establishment per basic CNPJ is needed. Iterate the
+        # narrow columns directly to avoid copying a full establishment chunk
+        # and allocating several temporary pandas columns.
+        needed = df[["cnpj_basico", "cnpj_ordem", "cnpj_dv", "cnae_principal", "uf", "municipio"]]
+        for basico, ordem, dv, cnae, uf, mun in needed.itertuples(index=False, name=None):
+            basico = str(basico).zfill(8)
+            if basico in self._estab_lookup:
+                continue
+            cnpj_raw = basico + str(ordem).zfill(4) + str(dv).zfill(2)
+            self._estab_lookup[basico] = (
+                format_cnpj(cnpj_raw), str(cnae), str(uf), str(mun),
+            )
         return self._estab_lookup
 
     def _transform_empresas_rf(self, df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -972,8 +969,6 @@ class CNPJPipeline(Pipeline):
         partner_relationships: list[dict[str, Any]]
         pj_relationships: list[dict[str, Any]]
         companies: list[dict[str, Any]]
-        dict_result: dict[str, Any]
-
         if not raw_estabelecimentos.empty:
             self._build_estab_lookup(raw_estabelecimentos)
 
@@ -983,7 +978,7 @@ class CNPJPipeline(Pipeline):
         else:
             companies = self._transform_empresas_simple(raw_empresas)
             companies = deduplicate_rows(companies, ["cnpj"])
-        dict_result["companies"] = companies
+        dict_result: dict[str, Any] = {"companies": companies}
         
         logger.info("Transformed %d companies", len(companies))
 
@@ -1001,10 +996,10 @@ class CNPJPipeline(Pipeline):
                 pj_rels,
             ) = self._transform_socios_simple(raw_socios)
 
-        dict_result = {
+        dict_result.update({
             "partners": deduplicate_rows(partners, ["cpf"]),
-            "partial_partners": deduplicate_rows(partial_partners, ["partner_id"])
-        }
+            "partial_partners": deduplicate_rows(partial_partners, ["partner_id"]),
+        })
 
         if self.history: 
             dict_result["snapshot_relationships"] = self._build_snapshot_relationships(
@@ -1087,6 +1082,37 @@ class CNPJPipeline(Pipeline):
         )
         return _BQChunkAdapter(reader, rename_map, drop_cols)  # type: ignore[return-value]
 
+    def run(self) -> None:
+        """Use chunked loading for production files; keep fixtures on base ETL."""
+        if self.limit:
+            # The legacy path applies one consistent limit across each input.
+            # Streaming limits require per-file accounting and remain opt-in.
+            super().run()
+            return
+
+        rf_companies = self._find_rf_files("*EMPRE*") or self._find_rf_files("Empresas*")
+        bq_pattern = "empresas_history.csv" if self.history else "empresas_*.csv"
+        bq_companies = self._find_bq_files(bq_pattern)
+        if not rf_companies and not bq_companies:
+            super().run()
+            return
+
+        started_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._upsert_ingestion_run(status="running", started_at=started_at)
+        try:
+            self.run_streaming()
+            finished_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._upsert_ingestion_run(
+                status="loaded", started_at=started_at, finished_at=finished_at,
+            )
+        except Exception as exc:
+            finished_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._upsert_ingestion_run(
+                status="quality_fail", started_at=started_at,
+                finished_at=finished_at, error=str(exc)[:1000],
+            )
+            raise
+
     def run_streaming(self, start_phase: int = 1) -> None:
         """Stream-process data files chunk-by-chunk. For datasets that don't fit in memory.
 
@@ -1108,7 +1134,8 @@ class CNPJPipeline(Pipeline):
         estab_files = self._find_rf_files("*ESTABELE*")
         if not estab_files:
             estab_files = self._find_rf_files("Estabelecimentos*")
-        use_bq = not estab_files
+        rf_company_files = self._find_rf_files("*EMPRE*") or self._find_rf_files("Empresas*")
+        use_bq = not (estab_files or rf_company_files)
 
         if use_bq:
             if self.history:

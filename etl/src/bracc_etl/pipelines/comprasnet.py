@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterator
 from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -73,9 +74,70 @@ class ComprasnetPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
-        self.contracts: list[dict[str, Any]] = []
+        self._processed_contracts = 0
+
+    def _iter_json_array(self, path: Path) -> Iterator[dict[str, Any]]:
+        """Yield objects from a JSON array without reading the whole file."""
+        decoder = json.JSONDecoder()
+        buffer = ""
+        eof = False
+        with path.open("r", encoding="utf-8") as source:
+            while not buffer.strip() and not eof:
+                buffer = source.read(64 * 1024)
+                eof = not buffer
+            buffer = buffer.lstrip()
+            if not buffer.startswith("["):
+                raise ValueError(f"Expected a JSON array in {path}")
+            buffer = buffer[1:]
+
+            while True:
+                buffer = buffer.lstrip()
+                if buffer.startswith(","):
+                    buffer = buffer[1:].lstrip()
+                if buffer.startswith("]"):
+                    return
+                if not buffer and eof:
+                    raise ValueError(f"Unterminated JSON array in {path}")
+                try:
+                    value, end = decoder.raw_decode(buffer)
+                except json.JSONDecodeError:
+                    chunk = source.read(64 * 1024)
+                    eof = not chunk
+                    buffer += chunk
+                    if eof:
+                        raise
+                    continue
+                if not isinstance(value, dict):
+                    raise ValueError(f"Expected object entries in {path}")
+                yield value
+                buffer = buffer[end:]
+
+    def iter_extract(self) -> Iterator[list[dict[str, Any]]]:
+        """Yield bounded batches from each downloaded PNCP JSON array."""
+        src_dir = Path(self.data_dir) / "comprasnet"
+        json_files = sorted(src_dir.glob("*_contratos.json"))
+        self._processed_contracts = 0
+        if not json_files:
+            logger.warning("No PNCP JSON files found in %s", src_dir)
+            return
+
+        for path in json_files:
+            batch: list[dict[str, Any]] = []
+            records_read = 0
+            for record in self._iter_json_array(path):
+                if self.limit and self._processed_contracts >= self.limit:
+                    return
+                batch.append(record)
+                records_read += 1
+                if len(batch) >= self.chunk_size:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+            logger.info("  Read %d records from %s", records_read, path.name)
 
     def extract(self) -> list[dict[str, Any]]:
+        """Compatibility extraction for callers that need a complete list."""
         src_dir = Path(self.data_dir) / "comprasnet"
         json_files = sorted(src_dir.glob("*_contratos.json"))
         if not json_files:
@@ -84,7 +146,7 @@ class ComprasnetPipeline(Pipeline):
 
         all_records: list[dict[str, Any]] = []
         for f in json_files:
-            records = json.loads(f.read_text(encoding="utf-8"))
+            records = list(self._iter_json_array(f))
             all_records.extend(records)
             logger.info("  Loaded %d records from %s", len(records), f.name)
 
@@ -92,9 +154,6 @@ class ComprasnetPipeline(Pipeline):
         return all_records
 
     def transform(self, data:list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not hasattr(self, "_raw_records"):
-            return
-
         contracts: list[dict[str, Any]] = []
         skipped_no_cnpj = 0
         skipped_no_value = 0
@@ -176,13 +235,15 @@ class ComprasnetPipeline(Pipeline):
 
         logger.info(
             "Transformed: %d contracts (skipped %d no-CNPJ, %d zero-value)",
-            len(self.contracts),
+            len(contracts),
             skipped_no_cnpj,
             skipped_no_value,
         )
 
         if self.limit:
-            contracts = contracts[: self.limit]
+            remaining = max(0, self.limit - self._processed_contracts)
+            contracts = contracts[:remaining]
+            self._processed_contracts += len(contracts)
         return contracts
 
     def load(self, data: list[dict[str, Any]]) -> None:
@@ -210,6 +271,7 @@ class ComprasnetPipeline(Pipeline):
             "Contract", contract_nodes, key_field="contract_id",
         )
         logger.info("Loaded %d Contract nodes", count)
+        del contract_nodes
 
         # Ensure Company nodes exist for suppliers
         companies = deduplicate_rows(
@@ -221,6 +283,7 @@ class ComprasnetPipeline(Pipeline):
         )
         count = loader.load_nodes("Company", companies, key_field="cnpj")
         logger.info("Merged %d Company nodes", count)
+        del companies
 
         # VENCEU: Company -> Contract
         rels = [
@@ -236,6 +299,7 @@ class ComprasnetPipeline(Pipeline):
             target_key="contract_id",
         )
         logger.info("Created %d VENCEU relationships", count)
+        del rels
 
         # REFERENTE_A: Contract -> Bid (deterministic PNCP linkage)
         contract_bid_rels = [

@@ -143,6 +143,9 @@ class Pipeline(ABC):
         """Load one transformed unit. Override for chunk-specific behavior."""
         self.load(data)
 
+    def finalize(self) -> None:
+        """Run once after the last chunk and before marking the pipeline loaded."""
+
     def run(self) -> None:
         """Execute extraction, transformation and loading one unit at a time."""
         started_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -161,6 +164,7 @@ class Pipeline(ABC):
                 self.load_chunk(transformed_chunk)
                 del transformed_chunk
 
+            self.finalize()
             finished_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             self._upsert_ingestion_run(
                 status="loaded",

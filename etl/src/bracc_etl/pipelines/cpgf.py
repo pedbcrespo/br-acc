@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -86,50 +87,62 @@ class CpgfPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
-        self._raw: pd.DataFrame = pd.DataFrame()
-        self.expenses: list[dict[str, Any]] = []
-        self.cardholders: list[dict[str, Any]] = []
-        self.gastou_cartao_rels: list[dict[str, Any]] = []
+        self._processed_expenses = 0
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield normalized CSV chunks so raw CPGF files are never concatenated."""
         cpgf_dir = Path(self.data_dir) / "cpgf"
         csv_files = sorted(cpgf_dir.glob("*.csv"))
+        self._processed_expenses = 0
         if not csv_files:
             logger.warning("No CSV files found in %s", cpgf_dir)
             return
 
-        frames: list[pd.DataFrame] = []
-        for f in csv_files:
-            df = pd.read_csv(
-                f,
+        for path in csv_files:
+            rows_read = 0
+            for chunk in pd.read_csv(
+                path,
                 sep=";",
                 dtype=str,
                 encoding="latin-1",
                 keep_default_na=False,
-            )
-            frames.append(df)
-            logger.info("  Loaded %d rows from %s", len(df), f.name)
+                chunksize=self.chunk_size,
+            ):
+                if self.limit and self._processed_expenses >= self.limit:
+                    return
+                chunk = _normalize_columns(chunk)
+                rows_read += len(chunk)
+                yield chunk
+            logger.info("  Read %d rows from %s", rows_read, path.name)
 
-        raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        raw = _normalize_columns(raw)
-        logger.info("Total raw rows: %d", len(raw))
-        return raw
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting the full DataFrame."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
 
     def transform(self, data: pd.DataFrame) -> dict[str, Any]:
-        if data:
-            return {}
+        if data is None or data.empty:
+            return {"expenses": [], "cardholders": [], "gastou_cartao_rels": []}
 
         expenses: list[dict[str, Any]] = []
         cardholders_map: dict[str, dict[str, Any]] = {}
         gastou_cartao: list[dict[str, Any]] = []
         skipped = 0
 
-        for _, row in data.iterrows():
-            cpf_raw = str(row.get("CPF PORTADOR", "")).strip()
+        column_indexes = {name: index for index, name in enumerate(data.columns)}
+
+        def value(values: tuple[Any, ...], column: str) -> str:
+            index = column_indexes.get(column)
+            return str(values[index]) if index is not None else ""
+
+        for values in data.itertuples(index=False, name=None):
+            cpf_raw = value(values, "CPF PORTADOR").strip()
             digits = strip_document(cpf_raw)
 
             cardholder_name = normalize_name(
-                str(row.get("NOME PORTADOR", ""))
+                value(values, "NOME PORTADOR")
             )
             if not cardholder_name:
                 skipped += 1
@@ -138,15 +151,15 @@ class CpgfPipeline(Pipeline):
             # Use full CPF when available, otherwise keep masked format
             cpf_formatted = format_cpf(cpf_raw) if len(digits) == 11 else cpf_raw
 
-            amount = _parse_brl_value(str(row.get("VALOR TRANSACAO", "")))
+            amount = _parse_brl_value(value(values, "VALOR TRANSACAO"))
             if amount == 0.0:
                 skipped += 1
                 continue
 
-            agency = str(row.get("NOME ORGAO SUPERIOR", "")).strip()
-            date = parse_date(str(row.get("DATA TRANSACAO", "")))
-            description = str(row.get("NOME FAVORECIDO", "")).strip()
-            transaction_type = str(row.get("TRANSACAO", "")).strip()
+            agency = value(values, "NOME ORGAO SUPERIOR").strip()
+            date = parse_date(value(values, "DATA TRANSACAO"))
+            description = value(values, "NOME FAVORECIDO").strip()
+            transaction_type = value(values, "TRANSACAO").strip()
 
             expense_id = _make_expense_id(
                 cpf_formatted, date, str(amount), description
@@ -176,7 +189,7 @@ class CpgfPipeline(Pipeline):
                     "target_key": expense_id,
                 })
 
-            if self.limit and len(expenses) >= self.limit:
+            if self.limit and self._processed_expenses + len(expenses) >= self.limit:
                 break
 
         dict_result = {
@@ -191,6 +204,7 @@ class CpgfPipeline(Pipeline):
             len(dict_result["cardholders"]),
             skipped,
         )
+        self._processed_expenses += len(dict_result["expenses"])
         return dict_result
 
     def load(self, data:dict[str, Any]) -> None:
