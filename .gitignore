@@ -19,6 +19,7 @@ frontend/dist/
 # IDE
 .vscode/
 .idea/
+codealike.json
 *.swp
 *.swo
 *~
