@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,11 +31,15 @@ def _stable_id(*parts: str, length: int = 24) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:length]
 
 
-def _pick(row: pd.Series, *keys: str) -> str:
+def _pick_values(
+    values: tuple[Any, ...], indexes: dict[str, int], *keys: str,
+) -> str:
     for key in keys:
-        value = str(row.get(key, "")).strip()
-        if value:
-            return value
+        index = indexes.get(key)
+        if index is not None:
+            value = str(values[index]).strip()
+            if value:
+                return value
     return ""
 
 
@@ -54,19 +59,23 @@ class DatajudPipeline(Pipeline):
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
     def extract(self) -> dict[str, pd.DataFrame]:
+        """Compatibility extraction for callers requesting complete DataFrames."""
         src_dir = Path(self.data_dir) / "datajud"
         cases_csv = src_dir / "cases.csv"
         parties_csv = src_dir / "parties.csv"
-
-        dict_results: dict[str, pd.DataFrame] = {}
-
+        dict_results = {"raw_cases": pd.DataFrame(), "raw_parties": pd.DataFrame()}
         if cases_csv.exists():
-            dict_results["raw_cases"] = pd.read_csv(cases_csv, dtype=str, keep_default_na=False)
-
+            dict_results["raw_cases"] = pd.read_csv(
+                cases_csv, dtype=str, keep_default_na=False,
+            )
         if parties_csv.exists():
-            dict_results["raw_parties"] = pd.read_csv(parties_csv, dtype=str, keep_default_na=False)
-
-        if dict_results["raw_cases"].empty and not cases_csv.exists():
+            dict_results["raw_parties"] = pd.read_csv(
+                parties_csv, dtype=str, keep_default_na=False,
+            )
+        if self.limit:
+            dict_results["raw_cases"] = dict_results["raw_cases"].head(self.limit)
+            dict_results["raw_parties"] = dict_results["raw_parties"].head(self.limit)
+        if not cases_csv.exists():
             dry_run_manifest = src_dir / "dry_run_manifest.json"
             if dry_run_manifest.exists():
                 try:
@@ -78,10 +87,6 @@ class DatajudPipeline(Pipeline):
                 except json.JSONDecodeError:
                     logger.info("[datajud] dry-run mode: manifest present")
 
-        if self.limit:
-            dict_results["raw_cases"] = dict_results["raw_cases"].head(self.limit)
-            dict_results["raw_parties"] = dict_results["raw_parties"].head(self.limit)
-
         logger.info(
             "[datajud] extracted cases=%d parties=%d",
             len(dict_results["raw_cases"]),
@@ -89,28 +94,71 @@ class DatajudPipeline(Pipeline):
         )
         return dict_results
 
-    def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
-        dict_results: dict[str, list[dict[str, Any]]] = {}
-        if not data["raw_cases"].empty:
-            dict_results["cases"] = self._transform_cases(data["raw_cases"])
-        if not data["raw_parties"].empty:
-            result = self._transform_parties(data["raw_parties"])
-            dict_results.update(result)
-        return dict_results
+    def iter_extract(self) -> Iterator[tuple[str, pd.DataFrame]]:
+        """Yield bounded case and party chunks, loading cases before parties."""
+        src_dir = Path(self.data_dir) / "datajud"
+        if not (src_dir / "cases.csv").exists():
+            manifest = src_dir / "dry_run_manifest.json"
+            if manifest.exists():
+                try:
+                    payload = json.loads(manifest.read_text(encoding="utf-8"))
+                    logger.info(
+                        "[datajud] dry-run mode: %s",
+                        payload.get("message", "manifest found"),
+                    )
+                except json.JSONDecodeError:
+                    logger.info("[datajud] dry-run mode: manifest present")
+        for kind, filename in (("cases", "cases.csv"), ("parties", "parties.csv")):
+            path = src_dir / filename
+            if not path.exists():
+                continue
+            remaining = self.limit
+            for chunk in pd.read_csv(
+                path,
+                dtype=str,
+                keep_default_na=False,
+                chunksize=self.chunk_size,
+            ):
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    chunk = chunk.head(remaining)
+                    remaining -= len(chunk)
+                if not chunk.empty:
+                    yield kind, chunk
+
+    def transform(
+        self, data: tuple[str, pd.DataFrame] | dict[str, pd.DataFrame],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if isinstance(data, tuple):
+            kind, chunk = data
+            if kind == "cases":
+                return {"cases": self._transform_cases(chunk)}
+            return self._transform_parties(chunk)
+
+        results: dict[str, list[dict[str, Any]]] = {}
+        raw_cases = data.get("raw_cases", pd.DataFrame())
+        raw_parties = data.get("raw_parties", pd.DataFrame())
+        if not raw_cases.empty:
+            results["cases"] = self._transform_cases(raw_cases)
+        if not raw_parties.empty:
+            results.update(self._transform_parties(raw_parties))
+        return results
 
     def _transform_cases(self, data: pd.DataFrame) -> list[dict[str, Any]]:
         cases: list[dict[str, Any]] = []
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
 
-        for _, row in data.iterrows():
-            case_id = _pick(row, "judicial_case_id", "case_id", "id")
-            case_number = _pick(row, "case_number", "numero_processo")
-            court = _pick(row, "court", "tribunal")
-            branch = _pick(row, "branch", "segmento")
-            class_name = _pick(row, "class", "classe")
-            subject = normalize_name(_pick(row, "subject", "assunto"))
-            filed_at = parse_date(_pick(row, "filed_at", "data_ajuizamento"))
-            status = _pick(row, "status", "situacao")
-            source_url = _pick(row, "source_url", "url")
+        for values in data.itertuples(index=False, name=None):
+            case_id = _pick_values(values, indexes, "judicial_case_id", "case_id", "id")
+            case_number = _pick_values(values, indexes, "case_number", "numero_processo")
+            court = _pick_values(values, indexes, "court", "tribunal")
+            branch = _pick_values(values, indexes, "branch", "segmento")
+            class_name = _pick_values(values, indexes, "class", "classe")
+            subject = normalize_name(_pick_values(values, indexes, "subject", "assunto"))
+            filed_at = parse_date(_pick_values(values, indexes, "filed_at", "data_ajuizamento"))
+            status = _pick_values(values, indexes, "status", "situacao")
+            source_url = _pick_values(values, indexes, "source_url", "url")
 
             if not case_id:
                 case_id = _stable_id(case_number, court, filed_at)
@@ -136,16 +184,19 @@ class DatajudPipeline(Pipeline):
         person_rels: list[dict[str, Any]] = []
         company_rels: list[dict[str, Any]] = []
 
-        for _, row in data.iterrows():
-            case_id = _pick(row, "judicial_case_id", "case_id", "id_processo")
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
+        for values in data.itertuples(index=False, name=None):
+            case_id = _pick_values(values, indexes, "judicial_case_id", "case_id", "id_processo")
             if not case_id:
                 continue
 
-            role = _pick(row, "role", "polo", "tipo_parte")
-            party_name = normalize_name(_pick(row, "party_name", "nome", "parte"))
+            role = _pick_values(values, indexes, "role", "polo", "tipo_parte")
+            party_name = normalize_name(
+                _pick_values(values, indexes, "party_name", "nome", "parte"),
+            )
 
-            cpf_digits = strip_document(_pick(row, "party_cpf", "cpf"))
-            cnpj_digits = strip_document(_pick(row, "party_cnpj", "cnpj"))
+            cpf_digits = strip_document(_pick_values(values, indexes, "party_cpf", "cpf"))
+            cnpj_digits = strip_document(_pick_values(values, indexes, "party_cnpj", "cnpj"))
 
             if len(cpf_digits) == 11:
                 cpf = format_cpf(cpf_digits)

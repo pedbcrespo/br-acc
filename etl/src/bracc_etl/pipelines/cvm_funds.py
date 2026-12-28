@@ -7,6 +7,7 @@ Creates Fund nodes linked to Company nodes via ADMINISTRA and GERE relationships
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,8 +47,10 @@ class CvmFundsPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, chunk_size=chunk_size, **kwargs)
+        self._processed_funds = 0
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Read the CVM registry incrementally and yield bounded DataFrames."""
         cvm_funds_dir = Path(self.data_dir) / "cvm_funds"
         csv_path = cvm_funds_dir / "cad_fi.csv"
 
@@ -55,7 +58,8 @@ class CvmFundsPipeline(Pipeline):
             msg = f"CVM fund registry file not found: {csv_path}"
             raise FileNotFoundError(msg)
 
-        raw = pd.read_csv(
+        self._processed_funds = 0
+        chunks = pd.read_csv(
             csv_path,
             sep=";",
             dtype=str,
@@ -64,98 +68,92 @@ class CvmFundsPipeline(Pipeline):
             chunksize=self.chunk_size,
         )
 
-        logger.info("[cvm_funds] Extracted %d rows from cad_fi.csv", len(raw))
-        return raw  
+        for chunk in chunks:
+            if self.limit and self._processed_funds >= self.limit:
+                return
+            yield chunk
 
-    def transform(self, data:pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting a complete DataFrame."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if data is None or data.empty:
+            return {"funds": [], "admin_rels": [], "manager_rels": []}
+
         funds: list[dict[str, Any]] = []
-        admin_rels: list[dict[str, Any]] = []
-        manager_rels: list[dict[str, Any]] = []
+        column_indexes = {name: index for index, name in enumerate(data.columns)}
 
-        dict_result: dict[str, list[dict[str, Any]]] = {}
+        def value(values: tuple[Any, ...], column: str) -> str:
+            index = column_indexes.get(column)
+            return str(values[index]) if index is not None else ""
 
-        for _, row in data.iterrows():
-            # Fund CNPJ
-            fund_cnpj_raw = str(row.get("CNPJ_FUNDO", "")).strip()
-            fund_digits = strip_document(fund_cnpj_raw)
+        for values in data.itertuples(index=False, name=None):
+            fund_digits = strip_document(value(values, "CNPJ_FUNDO").strip())
             if len(fund_digits) != 14:
                 continue
 
-            fund_cnpj = format_cnpj(fund_digits)
-
-            status = str(row.get("SIT", "")).strip().upper()
+            status = value(values, "SIT").strip().upper()
             if status in _EXCLUDED_STATUSES:
                 continue
 
-            fund_name = normalize_name(str(row.get("DENOM_SOCIAL", "")))
-            fund_type = str(row.get("CLASSE", "")).strip()
-
-            # Administrator CNPJ
-            admin_cnpj_raw = str(row.get("CNPJ_ADMIN", "")).strip()
-            admin_digits = strip_document(admin_cnpj_raw)
+            admin_digits = strip_document(value(values, "CNPJ_ADMIN").strip())
             admin_cnpj = format_cnpj(admin_digits) if len(admin_digits) == 14 else ""
-            admin_name = normalize_name(str(row.get("ADMIN", "")))
 
             # Manager CNPJ (can be PF or PJ — only use PJ)
-            pf_pj = str(row.get("PF_PJ_GESTOR", "")).strip().upper()
-            manager_cnpj_raw = str(row.get("CPF_CNPJ_GESTOR", "")).strip()
-            manager_digits = strip_document(manager_cnpj_raw)
+            manager_digits = strip_document(value(values, "CPF_CNPJ_GESTOR").strip())
             manager_cnpj = ""
-            if pf_pj == "PJ" and len(manager_digits) == 14:
+            if value(values, "PF_PJ_GESTOR").strip().upper() == "PJ" and len(manager_digits) == 14:
                 manager_cnpj = format_cnpj(manager_digits)
-            manager_name = normalize_name(str(row.get("GESTOR", "")))
 
             funds.append({
-                "fund_cnpj": fund_cnpj,
-                "fund_name": fund_name,
-                "fund_type": fund_type,
+                "fund_cnpj": format_cnpj(fund_digits),
+                "fund_name": normalize_name(value(values, "DENOM_SOCIAL")),
+                "fund_type": value(values, "CLASSE").strip(),
                 "administrator_cnpj": admin_cnpj,
-                "administrator_name": admin_name,
+                "administrator_name": normalize_name(value(values, "ADMIN")),
                 "manager_cnpj": manager_cnpj,
-                "manager_name": manager_name,
+                "manager_name": normalize_name(value(values, "GESTOR")),
                 "status": status,
                 "source": "cvm_funds",
             })
 
-            # ADMINISTRA relationship
-            if admin_cnpj:
-                admin_rels.append({
-                    "source_key": admin_cnpj,
-                    "target_key": fund_cnpj,
-                    "admin_name": admin_name,
-                })
-
-            # GERE relationship
-            if manager_cnpj:
-                manager_rels.append({
-                    "source_key": manager_cnpj,
-                    "target_key": fund_cnpj,
-                    "manager_name": manager_name,
-                })
-
-        dict_result["funds"] = deduplicate_rows(funds, ["fund_cnpj"])
-
+        selected_funds = deduplicate_rows(funds, ["fund_cnpj"])
         if self.limit:
-            dict_result["funds"] = dict_result["funds"][: self.limit]
+            remaining = max(0, self.limit - self._processed_funds)
+            selected_funds = selected_funds[:remaining]
+            self._processed_funds += len(selected_funds)
 
-        # Deduplicate rels based on source+target pair
-        seen_admin: set[tuple[str, str]] = set()
-        deduped_admin: list[dict[str, Any]] = []
-        for rel in admin_rels:
-            pair = (rel["source_key"], rel["target_key"])
-            if pair not in seen_admin:
-                seen_admin.add(pair)
-                deduped_admin.append(rel)
-        dict_result["admin_rels"] = deduped_admin
-
-        seen_mgr: set[tuple[str, str]] = set()
-        deduped_mgr: list[dict[str, Any]] = []
-        for rel in manager_rels:
-            pair = (rel["source_key"], rel["target_key"])
-            if pair not in seen_mgr:
-                seen_mgr.add(pair)
-                deduped_mgr.append(rel)
-        dict_result["manager_rels"] = deduped_mgr
+        admin_rels = deduplicate_rows(
+            [
+                {
+                    "source_key": fund["administrator_cnpj"],
+                    "target_key": fund["fund_cnpj"],
+                    "admin_name": fund["administrator_name"],
+                }
+                for fund in selected_funds if fund["administrator_cnpj"]
+            ],
+            ["source_key", "target_key"],
+        )
+        manager_rels = deduplicate_rows(
+            [
+                {
+                    "source_key": fund["manager_cnpj"],
+                    "target_key": fund["fund_cnpj"],
+                    "manager_name": fund["manager_name"],
+                }
+                for fund in selected_funds if fund["manager_cnpj"]
+            ],
+            ["source_key", "target_key"],
+        )
+        dict_result = {
+            "funds": selected_funds,
+            "admin_rels": admin_rels,
+            "manager_rels": manager_rels,
+        }
 
         logger.info(
             "[cvm_funds] Transformed: %d funds, %d ADMINISTRA rels, %d GERE rels",

@@ -7,6 +7,8 @@ Creates CVMProceeding nodes linked to Company/Person nodes via CVM_SANCIONADA.
 from __future__ import annotations
 
 import logging
+import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,13 +42,11 @@ class CvmPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
+        self._processed_proceedings = 0
 
-    def extract(self) -> dict[str, pd.DataFrame]:
+    def iter_extract(self) -> Iterator[dict[str, Any]]:
+        """Index accused rows on disk, then yield proceedings with matching rows."""
         cvm_dir = Path(self.data_dir) / "cvm"
-        raw_processos: pd.DataFrame = pd.DataFrame()
-        raw_acusados: pd.DataFrame = pd.DataFrame()
-
-        # New CVM format (processo_sancionador.zip contents)
         proc_path = cvm_dir / "processo_sancionador.csv"
         acusado_path = cvm_dir / "processo_sancionador_acusado.csv"
 
@@ -54,59 +54,125 @@ class CvmPipeline(Pipeline):
             msg = f"CVM proceedings file not found: {proc_path}"
             raise FileNotFoundError(msg)
 
-        raw_processos = pd.read_csv(
-            proc_path,
-            sep=";",
-            dtype=str,
-            keep_default_na=False,
-            encoding="latin-1",
-            chunksize=self.chunk_size,
-        )
-        if acusado_path.exists():
-            raw_acusados = pd.read_csv(
-                acusado_path,
+        self._processed_proceedings = 0
+        connection = sqlite3.connect("")
+        try:
+            connection.execute(
+                "CREATE TABLE accused (nup TEXT, name TEXT, status TEXT, date TEXT)"
+            )
+            connection.execute("CREATE INDEX accused_nup_idx ON accused(nup)")
+            if acusado_path.exists():
+                for chunk in pd.read_csv(
+                    acusado_path,
+                    sep=";",
+                    dtype=str,
+                    keep_default_na=False,
+                    encoding="latin-1",
+                    chunksize=self.chunk_size,
+                ):
+                    indexes = {name: idx for idx, name in enumerate(chunk.columns)}
+
+                    def accused_value(values: tuple[Any, ...], column: str) -> str:
+                        index = indexes.get(column)
+                        return str(values[index]) if index is not None else ""
+
+                    rows = (
+                        (
+                            accused_value(values, "NUP").strip(),
+                            normalize_name(accused_value(values, "Nome_Acusado")),
+                            accused_value(values, "Situacao").strip(),
+                            parse_date(accused_value(values, "Data_Situacao")),
+                        )
+                        for values in chunk.itertuples(index=False, name=None)
+                        if accused_value(values, "NUP").strip()
+                    )
+                    connection.executemany(
+                        "INSERT INTO accused VALUES (?, ?, ?, ?)", rows,
+                    )
+            connection.commit()
+
+            for chunk in pd.read_csv(
+                proc_path,
                 sep=";",
                 dtype=str,
                 keep_default_na=False,
                 encoding="latin-1",
                 chunksize=self.chunk_size,
+            ):
+                if self.limit and self._processed_proceedings >= self.limit:
+                    return
+                nups = list(dict.fromkeys(
+                    str(value).strip()
+                    for value in chunk.get("NUP", pd.Series(dtype=str))
+                    if str(value).strip()
+                ))
+                accused_by_nup: dict[str, list[dict[str, str]]] = {}
+                for start in range(0, len(nups), 500):
+                    keys = nups[start : start + 500]
+                    placeholders = ",".join("?" for _ in keys)
+                    for nup, name, status, date in connection.execute(
+                        "SELECT nup, name, status, date "
+                        f"FROM accused WHERE nup IN ({placeholders})",
+                        keys,
+                    ):
+                        accused_by_nup.setdefault(nup, []).append(
+                            {"name": name, "status": status, "date": date},
+                        )
+                yield {"raw_processos": chunk, "accused_by_nup": accused_by_nup}
+        finally:
+            connection.close()
+
+    def extract(self) -> dict[str, pd.DataFrame]:
+        """Compatibility extraction for callers requesting complete DataFrames."""
+        cvm_dir = Path(self.data_dir) / "cvm"
+        proc_path = cvm_dir / "processo_sancionador.csv"
+        acusado_path = cvm_dir / "processo_sancionador_acusado.csv"
+        if not proc_path.exists():
+            raise FileNotFoundError(f"CVM proceedings file not found: {proc_path}")
+        raw_processos = pd.read_csv(
+            proc_path, sep=";", dtype=str, keep_default_na=False, encoding="latin-1",
+        )
+        raw_acusados = (
+            pd.read_csv(
+                acusado_path, sep=";", dtype=str, keep_default_na=False, encoding="latin-1",
             )
-        return {
-            "raw_processos": raw_processos,
-            "raw_acusados": raw_acusados
-        }
+            if acusado_path.exists() else pd.DataFrame()
+        )
+        return {"raw_processos": raw_processos, "raw_acusados": raw_acusados}
 
-    def transform(self, data: dict[str, pd.DataFrame]) -> dict[str, list[dict[str, Any]]]:
-        # Build accused lookup by NUP
-        accused_by_nup: dict[str, list[dict[str, str]]] = {}
-        dict_results: dict[str, list[dict[str, Any]]] = {}
-
-        if not data["raw_acusados"].empty:
-            for _, row in data["raw_acusados"].iterrows():
+    def transform(self, data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+        accused_by_nup = data.get("accused_by_nup")
+        if accused_by_nup is None:
+            accused_by_nup = {}
+            raw_acusados = data.get("raw_acusados", pd.DataFrame())
+            for row in raw_acusados.to_dict("records"):
                 nup = str(row.get("NUP", "")).strip()
-                if not nup:
-                    continue
-                nome = normalize_name(str(row.get("Nome_Acusado", "")))
-                situacao = str(row.get("Situacao", "")).strip()
-                data_sit = parse_date(str(row.get("Data_Situacao", "")))
-                accused_by_nup.setdefault(nup, []).append({
-                    "name": nome,
-                    "status": situacao,
-                    "date": data_sit,
-                })
+                if nup:
+                    accused_by_nup.setdefault(nup, []).append({
+                        "name": normalize_name(str(row.get("Nome_Acusado", ""))),
+                        "status": str(row.get("Situacao", "")).strip(),
+                        "date": parse_date(str(row.get("Data_Situacao", ""))),
+                    })
 
+        raw_processos = data.get("raw_processos", pd.DataFrame())
         proceedings: list[dict[str, Any]] = []
         entities: list[dict[str, Any]] = []
 
-        for _, row in data["raw_processos"].iterrows():
-            nup = str(row.get("NUP", "")).strip()
+        process_indexes = {name: idx for idx, name in enumerate(raw_processos.columns)}
+
+        def process_value(values: tuple[Any, ...], column: str) -> str:
+            index = process_indexes.get(column)
+            return str(values[index]) if index is not None else ""
+
+        for values in raw_processos.itertuples(index=False, name=None):
+            nup = process_value(values, "NUP").strip()
             if not nup:
                 continue
 
-            date = parse_date(str(row.get("Data_Abertura", "")))
-            fase = str(row.get("Fase_Atual", "")).strip()
-            objeto = str(row.get("Objeto", "")).strip()
-            ementa = str(row.get("Ementa", "")).strip()
+            date = parse_date(process_value(values, "Data_Abertura"))
+            fase = process_value(values, "Fase_Atual").strip()
+            objeto = process_value(values, "Objeto").strip()
+            ementa = process_value(values, "Ementa").strip()
 
             proceedings.append({
                 "pas_id": nup,
@@ -130,12 +196,19 @@ class CvmPipeline(Pipeline):
                     "accused_date": accused["date"],
                 })
 
-        dict_results["proceedings"] = deduplicate_rows(proceedings, ["pas_id"])
-        dict_results["accused_entities"] = entities
+        unique_proceedings = deduplicate_rows(proceedings, ["pas_id"])
 
         if self.limit:
-            dict_results["proceedings"] = dict_results["proceedings"][: self.limit]
-            dict_results["accused_entities"] = dict_results["accused_entities"][: self.limit]
+            remaining = max(0, self.limit - self._processed_proceedings)
+            unique_proceedings = unique_proceedings[:remaining]
+            allowed_nups = {row["pas_id"] for row in unique_proceedings}
+            entities = [row for row in entities if row["target_key"] in allowed_nups]
+            self._processed_proceedings += len(unique_proceedings)
+
+        dict_results = {
+            "proceedings": unique_proceedings,
+            "accused_entities": entities,
+        }
 
         logger.info(
             "Transformed: %d proceedings, %d accused entities",

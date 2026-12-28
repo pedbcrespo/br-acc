@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import csv
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bracc_etl.base import Pipeline
 from bracc_etl.loader import Neo4jBatchLoader
-from bracc_etl.transforms import format_cnpj, normalize_name, strip_document
+from bracc_etl.transforms import deduplicate_rows, format_cnpj, normalize_name, strip_document
 
 if TYPE_CHECKING:
     from neo4j import Driver
@@ -45,10 +46,10 @@ class InepPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> list[dict[str, str]]:
+    def iter_extract(self) -> Iterator[list[dict[str, str]]]:
+        """Read the large INEP CSV once and yield bounded row batches."""
         inep_dir = Path(self.data_dir) / "inep"
         csv_path = inep_dir / "microdados_ed_basica_2022.csv"
-        raw_rows: list[dict[str, str]] = []
 
         if not csv_path.exists():
             msg = f"INEP CSV not found at {csv_path}"
@@ -56,15 +57,26 @@ class InepPipeline(Pipeline):
 
         logger.info("[inep] Reading %s ...", csv_path)
 
+        batch: list[dict[str, str]] = []
+        total = 0
         with open(csv_path, encoding="latin-1", newline="") as f:
             reader = csv.DictReader(f, delimiter=";")
-            for i, row in enumerate(reader):
-                raw_rows.append(row)
-                if self.limit and i + 1 >= self.limit:
+            for row in reader:
+                if self.limit and total >= self.limit:
                     break
+                batch.append(row)
+                total += 1
+                if len(batch) >= self.chunk_size:
+                    yield batch
+                    batch = []
+        if batch:
+            yield batch
 
-        logger.info("[inep] Extracted %d rows", len(raw_rows))
-        return raw_rows
+        logger.info("[inep] Extracted %d rows", total)
+
+    def extract(self) -> list[dict[str, str]]:
+        """Compatibility extraction for callers requesting every row."""
+        return [row for batch in self.iter_extract() for row in batch]
 
     def _parse_int(self, value: str) -> int:
         """Parse an integer string, returning 0 for empty/invalid."""
@@ -131,8 +143,8 @@ class InepPipeline(Pipeline):
                         "target_key": school_id,
                     })
 
-        schools = schools
-        school_company_links = links
+        schools = deduplicate_rows(schools, ["school_id"])
+        school_company_links = deduplicate_rows(links, ["source_key", "target_key"])
         logger.info(
             "[inep] Transformed %d schools, %d company links",
             len(schools),

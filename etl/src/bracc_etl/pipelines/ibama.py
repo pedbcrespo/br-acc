@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -58,17 +59,42 @@ class IbamaPipeline(Pipeline):
             return ""
         return value.split(",")[0].strip()
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield embargo records in bounded chunks, skipping the large WKT field."""
         ibama_dir = Path(self.data_dir) / "ibama"
-        raw: pd.DataFrame = pd.DataFrame()
         if not ibama_dir.exists():
             logger.warning("[%s] Data directory not found: %s", self.name, ibama_dir)
-            return raw
+            return
         csv_path = ibama_dir / "areas_embargadas.csv"
         if not csv_path.exists():
             logger.warning("[%s] CSV file not found: %s", self.name, csv_path)
-            return raw
+            return
         logger.info("[ibama] Reading %s", csv_path)
+        remaining = self.limit if self.limit else None
+        for chunk in pd.read_csv(
+            csv_path,
+            sep=";",
+            dtype=str,
+            encoding="utf-8",
+            keep_default_na=False,
+            on_bad_lines="skip",
+            usecols=lambda c: c != "WKT_GEOM_AREA_EMBARGADA",
+            chunksize=self.chunk_size,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                yield chunk
+
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting a complete DataFrame."""
+        ibama_dir = Path(self.data_dir) / "ibama"
+        csv_path = ibama_dir / "areas_embargadas.csv"
+        if not csv_path.exists():
+            return pd.DataFrame()
         raw = pd.read_csv(
             csv_path,
             sep=";",
@@ -78,25 +104,33 @@ class IbamaPipeline(Pipeline):
             on_bad_lines="skip",
             usecols=lambda c: c != "WKT_GEOM_AREA_EMBARGADA",
         )
-        if self.limit:
-            raw = raw.head(self.limit)
-        logger.info("[ibama] Extracted %d rows", len(raw))
-        return raw
+        return raw.head(self.limit) if self.limit else raw
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if data is None or data.empty:
+            return {
+                "embargoes": [], "companies": [], "persons": [], "embargo_rels": [],
+            }
+
         embargoes: list[dict[str, Any]] = []
         companies: list[dict[str, Any]] = []
         persons: list[dict[str, Any]] = []
         rels: list[dict[str, Any]] = []
 
-        for _, row in data.iterrows():
-            seq = str(row["SEQ_TAD"]).strip()
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
+
+        def value(values: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(values[index]) if index is not None else ""
+
+        for values in data.itertuples(index=False, name=None):
+            seq = value(values, "SEQ_TAD").strip()
             if not seq:
                 continue
 
-            doc_raw = str(row["CPF_CNPJ_EMBARGADO"]).strip()
+            doc_raw = value(values, "CPF_CNPJ_EMBARGADO").strip()
             digits = strip_document(doc_raw)
-            nome = normalize_name(str(row["NOME_PESSOA_EMBARGADA"]))
+            nome = normalize_name(value(values, "NOME_PESSOA_EMBARGADA"))
             is_company = len(digits) == 14
             is_person = len(digits) == 11
 
@@ -106,14 +140,14 @@ class IbamaPipeline(Pipeline):
             doc_formatted = format_cnpj(doc_raw) if is_company else format_cpf(doc_raw)
 
             embargo_id = f"ibama_embargo_{seq}"
-            date_embargo = parse_date(str(row["DAT_EMBARGO"]))
-            area_ha = self._parse_area(str(row["QTD_AREA_EMBARGADA"]))
-            biome = self._primary_biome(str(row["DES_TIPO_BIOMA"]))
-            uf = str(row["SIG_UF_TAD"]).strip()
-            municipio = str(row["NOM_MUNICIPIO_TAD"]).strip()
-            infraction_desc = str(row["DES_INFRACAO"]).strip()[:500]
-            auto_num = str(row["NUM_AUTO_INFRACAO"]).strip()
-            processo = str(row["NUM_PROCESSO"]).strip()
+            date_embargo = parse_date(value(values, "DAT_EMBARGO"))
+            area_ha = self._parse_area(value(values, "QTD_AREA_EMBARGADA"))
+            biome = self._primary_biome(value(values, "DES_TIPO_BIOMA"))
+            uf = value(values, "SIG_UF_TAD").strip()
+            municipio = value(values, "NOM_MUNICIPIO_TAD").strip()
+            infraction_desc = value(values, "DES_INFRACAO").strip()[:500]
+            auto_num = value(values, "NUM_AUTO_INFRACAO").strip()
+            processo = value(values, "NUM_PROCESSO").strip()
 
             embargoes.append({
                 "embargo_id": embargo_id,
@@ -149,7 +183,7 @@ class IbamaPipeline(Pipeline):
         embargoes = deduplicate_rows(embargoes, ["embargo_id"])
         companies = deduplicate_rows(companies, ["cnpj"])
         persons = deduplicate_rows(persons, ["cpf"])
-        embargo_rels = rels
+        embargo_rels = deduplicate_rows(rels, ["source_key", "target_key"])
 
         logger.info(
             "[ibama] Transformed: %d embargoes, %d companies, %d persons, %d rels",

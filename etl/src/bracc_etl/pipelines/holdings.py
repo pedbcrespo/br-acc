@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
     from neo4j import Driver
 from bracc_etl.loader import Neo4jBatchLoader
 from bracc_etl.transforms import (
+    deduplicate_rows,
     format_cnpj,
     strip_document,
 )
@@ -39,9 +41,9 @@ class HoldingsPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield holding records in bounded CSV chunks."""
         holdings_dir = Path(self.data_dir) / "holdings"
-        raw: pd.DataFrame = pd.DataFrame()
         # Try gzipped CSV first, then plain CSV
         gz_path = holdings_dir / "holding.csv.gz"
         csv_path = holdings_dir / "holding.csv"
@@ -49,38 +51,58 @@ class HoldingsPipeline(Pipeline):
         read_opts: dict[str, Any] = {
             "dtype": str,
             "keep_default_na": False,
+            "chunksize": self.chunk_size,
         }
 
         if gz_path.exists():
             logger.info("[holdings] Reading %s", gz_path)
-            raw = pd.read_csv(gz_path, compression="gzip", **read_opts, chunksize=self.chunk_size)
+            chunks = pd.read_csv(gz_path, compression="gzip", **read_opts)
         elif csv_path.exists():
             logger.info("[holdings] Reading %s", csv_path)
-            raw = pd.read_csv(csv_path, **read_opts, chunksize=self.chunk_size)
+            chunks = pd.read_csv(csv_path, **read_opts)
         else:
             logger.warning(
                 "[holdings] No holding.csv or holding.csv.gz found at %s", holdings_dir
             )
+            return
+
+        remaining = self.limit if self.limit else None
+        for chunk in chunks:
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                yield chunk
+
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting all records."""
+        chunks = list(self.iter_extract())
+        if not chunks:
             return pd.DataFrame()
-
-        if self.limit:
-            raw = raw.head(self.limit)
-
-        logger.info("[holdings] Extracted %d rows", len(raw))
-        return raw
+        return pd.concat(chunks, ignore_index=True)
 
     def transform(self, data: pd.DataFrame) -> list[dict[str, Any]]:
-        rels: list[dict[str, Any]] = []
-        holding_rels: list[dict[str, Any]] = []
+        if data is None or data.empty:
+            return []
 
-        for _, row in data.iterrows():
+        rels: list[dict[str, Any]] = []
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
+
+        def value(values: tuple[Any, ...], *names: str) -> str:
+            for name in names:
+                index = indexes.get(name)
+                if index is not None:
+                    result = str(values[index]).strip()
+                    if result:
+                        return result
+            return ""
+
+        for values in data.itertuples(index=False, name=None):
             # Support both column naming conventions
-            cnpj_empresa_raw = str(
-                row.get("cnpj_empresa") or row.get("cnpj") or ""
-            ).strip()
-            cnpj_socia_raw = str(
-                row.get("cnpj_socia") or row.get("holding_cnpj") or ""
-            ).strip()
+            cnpj_empresa_raw = value(values, "cnpj_empresa", "cnpj")
+            cnpj_socia_raw = value(values, "cnpj_socia", "holding_cnpj")
 
             # Validate both CNPJs have exactly 14 digits
             digits_empresa = strip_document(cnpj_empresa_raw)
@@ -101,7 +123,7 @@ class HoldingsPipeline(Pipeline):
                 "target_key": cnpj_empresa,
             })
 
-        holding_rels = rels
+        holding_rels = deduplicate_rows(rels, ["source_key", "target_key"])
 
         logger.info(
             "[holdings] Transformed %d HOLDING_DE relationships",

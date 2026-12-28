@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -8,6 +9,7 @@ import pandas as pd
 from bracc_etl.base import Pipeline
 from bracc_etl.loader import Neo4jBatchLoader
 from bracc_etl.transforms import (
+    deduplicate_rows,
     format_cnpj,
     normalize_name,
     strip_document,
@@ -32,56 +34,86 @@ class DatasusPipeline(Pipeline):
         **kwargs: Any,
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, chunk_size=chunk_size, **kwargs)
-        self._raw: pd.DataFrame = pd.DataFrame()
-        self.facilities: list[dict[str, Any]] = []
-        self.company_links: list[dict[str, Any]] = []
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield bounded CNES CSV chunks for the base ETL lifecycle."""
         datasus_dir = Path(self.data_dir) / "datasus"
         csv_path = datasus_dir / "cnes_all.csv"
         if not csv_path.exists():
-            msg = f"CNES data not found at {csv_path}. Run scripts/download_datasus.py first."
+            msg = (
+                f"CNES data not found at {csv_path}. "
+                "Run scripts/download_datasus.py first."
+            )
             raise FileNotFoundError(msg)
 
-        raw = pd.read_csv(
+        remaining = self.limit if self.limit else None
+        for chunk in pd.read_csv(
             csv_path,
             dtype=str,
             keep_default_na=False,
-        )
-        if self.limit:
-            raw = raw.head(self.limit)
-        return raw
+            chunksize=self.chunk_size,
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                yield chunk
+
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting a complete DataFrame."""
+        datasus_dir = Path(self.data_dir) / "datasus"
+        csv_path = datasus_dir / "cnes_all.csv"
+        if not csv_path.exists():
+            raise FileNotFoundError(
+                f"CNES data not found at {csv_path}. Run scripts/download_datasus.py first."
+            )
+        raw = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+        return raw.head(self.limit) if self.limit else raw
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if data is None or data.empty:
+            return {"facilities": [], "company_links": []}
+
         facilities: list[dict[str, Any]] = []
         company_links: list[dict[str, Any]] = []
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
 
-        for _, row in data.iterrows():
-            cnes_code = str(row.get("codigo_cnes", "")).strip()
+        def value(values: tuple[Any, ...], column: str) -> str:
+            index = indexes.get(column)
+            return str(values[index]) if index is not None else ""
+
+        for values in data.itertuples(index=False, name=None):
+            cnes_code = value(values, "codigo_cnes").strip()
             if not cnes_code:
                 continue
 
             # Get CNPJ — prefer numero_cnpj_entidade, fall back to numero_cnpj
-            cnpj_raw = str(row.get("numero_cnpj_entidade", "")).strip()
+            cnpj_raw = value(values, "numero_cnpj_entidade").strip()
             if not cnpj_raw:
-                cnpj_raw = str(row.get("numero_cnpj", "")).strip()
+                cnpj_raw = value(values, "numero_cnpj").strip()
 
             cnpj_digits = strip_document(cnpj_raw)
             cnpj_formatted = format_cnpj(cnpj_raw) if len(cnpj_digits) == 14 else ""
 
-            razao = normalize_name(str(row.get("nome_razao_social", "")))
-            fantasia = normalize_name(str(row.get("nome_fantasia", "")))
+            razao = normalize_name(value(values, "nome_razao_social"))
+            fantasia = normalize_name(value(values, "nome_fantasia"))
             facility_name = fantasia or razao
 
-            tipo_unidade = str(row.get("codigo_tipo_unidade", "")).strip()
-            esfera = str(row.get("descricao_esfera_administrativa", "")).strip()
-            municipio = str(row.get("codigo_municipio", "")).strip()
-            uf = str(row.get("codigo_uf", "")).strip()
+            tipo_unidade = value(values, "codigo_tipo_unidade").strip()
+            esfera = value(values, "descricao_esfera_administrativa").strip()
+            municipio = value(values, "codigo_municipio").strip()
+            uf = value(values, "codigo_uf").strip()
             sus_key = "estabelecimento_faz_atendimento_ambulatorial_sus"
-            atende_sus_raw = str(row.get(sus_key, "")).strip().upper()
+            atende_sus_raw = value(values, sus_key).strip().upper()
             atende_sus = "1" if atende_sus_raw in ("1", "SIM", "S") else "0"
-            hospitalar = str(row.get("estabelecimento_possui_atendimento_hospitalar", "")).strip()
-            nat_juridica = str(row.get("descricao_natureza_juridica_estabelecimento", "")).strip()
+            hospitalar = value(
+                values, "estabelecimento_possui_atendimento_hospitalar",
+            ).strip()
+            nat_juridica = value(
+                values, "descricao_natureza_juridica_estabelecimento",
+            ).strip()
 
             facility = {
                 "cnes_code": cnes_code,
@@ -107,8 +139,10 @@ class DatasusPipeline(Pipeline):
                 })
 
         return {
-            "facilities": facilities,
-            "company_links": company_links
+            "facilities": deduplicate_rows(facilities, ["cnes_code"]),
+            "company_links": deduplicate_rows(
+                company_links, ["source_key", "target_key"],
+            ),
         }
 
     def load(self, data: dict[str, list[dict[str, Any]]]) -> None:
@@ -126,6 +160,7 @@ class DatasusPipeline(Pipeline):
                 for link in data["company_links"]
             ]
             loader.load_nodes("Company", company_rows, key_field="cnpj")
+            del company_rows
 
             # Create OPERA_UNIDADE relationships
             loader.load_relationships(

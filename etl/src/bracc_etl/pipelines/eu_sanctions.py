@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -79,16 +80,17 @@ class EuSanctionsPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> pd.DataFrame:
+    def iter_extract(self) -> Iterator[pd.DataFrame]:
+        """Yield bounded CSV chunks for the base ETL lifecycle."""
         eu_dir = Path(self.data_dir) / "eu_sanctions"
         csv_path = eu_dir / "eu_sanctions.csv"
-        raw: pd.DataFrame = pd.DataFrame()
         if not csv_path.exists():
             logger.warning("[eu_sanctions] eu_sanctions.csv not found at %s", csv_path)
-            return pd.DataFrame()
+            return
 
         logger.info("[eu_sanctions] Reading %s", csv_path)
-        raw = pd.read_csv(
+        remaining = self.limit if self.limit else None
+        for chunk in pd.read_csv(
             csv_path,
             dtype=str,
             encoding="utf-8-sig",
@@ -96,58 +98,58 @@ class EuSanctionsPipeline(Pipeline):
             on_bad_lines="skip",
             sep=";",
             chunksize=self.chunk_size,
-        )
+        ):
+            if remaining is not None:
+                if remaining <= 0:
+                    return
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if not chunk.empty:
+                yield chunk
 
-        if self.limit:
-            raw = raw.head(self.limit)
-
-        logger.info("[eu_sanctions] Extracted %d rows", len(raw))
-        return raw
+    def extract(self) -> pd.DataFrame:
+        """Compatibility extraction for callers requesting the complete CSV."""
+        chunks = list(self.iter_extract())
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
 
     def transform(self, data: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+        if data is None or data.empty:
+            return {"sanctions": [], "person_rels": [], "company_rels": []}
+
         sanctions: list[dict[str, Any]] = []
         person_rels: list[dict[str, Any]] = []
         company_rels: list[dict[str, Any]] = []
-        dict_results: dict[str, list[dict[str, Any]]] = {}
+        indexes = {name: idx for idx, name in enumerate(data.columns)}
 
-        for _, row in data.iterrows():
+        def value(values: tuple[Any, ...], *keys: str) -> str:
+            for key in keys:
+                index = indexes.get(key)
+                if index is not None:
+                    result = str(values[index]).strip()
+                    if result:
+                        return result
+            return ""
+
+        for values in data.itertuples(index=False, name=None):
             # Support both old column names and new EU consolidated format
-            name_raw = str(
-                row.get("NameAlias_WholeName")
-                or row.get("Naal_wholename")
-                or ""
-            ).strip()
+            name_raw = value(values, "NameAlias_WholeName", "Naal_wholename")
             if not name_raw:
                 continue
 
-            entity_type = _clean_entity_type(str(
-                row.get("Entity_SubjectType")
-                or row.get("Subject_type")
-                or ""
-            ))
+            entity_type = _clean_entity_type(
+                value(values, "Entity_SubjectType", "Subject_type"),
+            )
             if entity_type not in VALID_EU_TYPES:
                 continue
 
-            program = str(
-                row.get("Regulation_Programme")
-                or row.get("Programme")
-                or ""
-            ).strip()
-            regulation = str(
-                row.get("Entity_LogicalId")
-                or row.get("Entity_logical_id")
-                or ""
-            ).strip()
-            listed_date = str(
-                row.get("Regulation_PublicationDate")
-                or row.get("Leba_publication_date")
-                or ""
-            ).strip()
-            remark = str(
-                row.get("Entity_Remark")
-                or row.get("Entity_remark")
-                or ""
-            ).strip()
+            program = value(values, "Regulation_Programme", "Programme")
+            regulation = value(values, "Entity_LogicalId", "Entity_logical_id")
+            listed_date = value(
+                values, "Regulation_PublicationDate", "Leba_publication_date",
+            )
+            remark = value(values, "Entity_Remark", "Entity_remark")
 
             sanction_id = _generate_sanction_id(name_raw, program, regulation)
             name_normalized = normalize_name(name_raw)

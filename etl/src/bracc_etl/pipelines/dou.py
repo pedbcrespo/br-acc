@@ -14,10 +14,12 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from defusedxml.ElementTree import ParseError as _XmlParseError  # type: ignore[import-untyped]
+from defusedxml.ElementTree import iterparse as _safe_xml_iterparse  # type: ignore[import-untyped]
 from defusedxml.ElementTree import (
     parse as _safe_xml_parse,  # type: ignore[import-untyped,unused-ignore]
 )
@@ -147,7 +149,8 @@ class DouPipeline(Pipeline):
     ) -> None:
         super().__init__(driver, data_dir, limit=limit, **kwargs)
 
-    def extract(self) -> list[dict[str, str]]:
+    def iter_extract(self) -> Iterator[list[dict[str, str]]]:
+        """Stream acts from Parquet, XML, or legacy JSON sources in batches."""
         dou_dir = Path(self.data_dir) / "dou"
         if not dou_dir.exists():
             msg = f"DOU data directory not found at {dou_dir}"
@@ -157,19 +160,176 @@ class DouPipeline(Pipeline):
         parquet_files = sorted(dou_dir.rglob("*.parquet"))
         xml_files = sorted(dou_dir.rglob("*.xml"))
         json_files = sorted(dou_dir.glob("*.json"))
-        raw_acts: list[dict[str, str]] = []
-
         if parquet_files:
-            raw_acts = self._extract_parquet(parquet_files)
+            acts: Iterable[dict[str, str]] = self._iter_parquet(parquet_files)
         elif xml_files:
-            raw_acts = self._extract_xml(xml_files)
+            acts = self._iter_xml(xml_files)
         elif json_files:
-            raw_acts = self._extract_json(json_files)
+            acts = self._iter_json(json_files)
         else:
             logger.warning("[dou] No parquet, XML, or JSON files found in %s", dou_dir)
-            return []
-        logger.info("[dou] Extracted %d act records", len(raw_acts))
-        return raw_acts
+            return
+
+        batch: list[dict[str, str]] = []
+        total = 0
+        for act in acts:
+            if self.limit and total >= self.limit:
+                break
+            batch.append(act)
+            total += 1
+            if len(batch) >= self.chunk_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+        logger.info("[dou] Extracted %d act records", total)
+
+    def extract(self) -> list[dict[str, str]]:
+        """Compatibility extraction for callers requesting all act records."""
+        return [act for batch in self.iter_extract() for act in batch]
+
+    def _iter_parquet(self, parquet_files: list[Path]) -> Iterator[dict[str, str]]:
+        """Read Parquet row groups as bounded batches instead of whole files."""
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.compute as pc  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+        columns = [
+            "titulo", "orgao", "ementa", "excerto", "secao",
+            "data_publicacao", "url", "tipo_edicao",
+        ]
+        for path in parquet_files:
+            try:
+                parquet = pq.ParquetFile(path)
+                batches = parquet.iter_batches(
+                    batch_size=self.chunk_size, columns=columns,
+                )
+                for batch in batches:
+                    table = pa.Table.from_batches([batch])
+                    string_columns = [
+                        pc.cast(table.column(name), pa.string())
+                        for name in table.column_names
+                    ]
+                    frame = pa.table(
+                        dict(zip(table.column_names, string_columns, strict=True)),
+                    ).to_pandas()
+                    indexes = {name: i for i, name in enumerate(frame.columns)}
+                    for values in frame.itertuples(index=False, name=None):
+                        def get(name: str) -> str:
+                            index = indexes.get(name)
+                            return str(values[index] or "").strip() if index is not None else ""
+
+                        title = get("titulo")
+                        url = get("url")
+                        abstract = f"{get('ementa')} {get('excerto')}".strip()
+                        yield {
+                            "urlTitle": url.rsplit("/", 1)[-1] if url else title[:60],
+                            "title": title,
+                            "abstract": abstract[:2000],
+                            "pubDate": get("data_publicacao"),
+                            "pubName": f"DO{get('secao')}" if get("secao") else "",
+                            "artCategory": get("tipo_edicao"),
+                            "hierarchyStr": get("orgao"),
+                        }
+            except Exception:
+                logger.warning("[dou] Failed to read parquet: %s", path.name)
+
+    def _iter_xml(self, xml_files: list[Path]) -> Iterator[dict[str, str]]:
+        """Yield XML articles one at a time and clear parsed elements."""
+        for path in xml_files:
+            try:
+                context = _safe_xml_iterparse(path, events=("start", "end"))
+                root = None
+                for event, element in context:
+                    if event == "start" and root is None:
+                        root = element
+                    if event != "end" or element.tag != "article":
+                        continue
+
+                    identifica = element.find(".//identifica")
+                    texto = element.find(".//Texto")
+                    if texto is None:
+                        texto = element.find(".//texto")
+                    def child_text(name: str) -> str:
+                        child = identifica.find(name) if identifica is not None else None
+                        return (child.text or "").strip() if child is not None else ""
+
+                    abstract = ""
+                    if texto is not None:
+                        abstract = " ".join(
+                            (node.text or "").strip()
+                            for node in texto.iter()
+                            if node.text and node.text.strip()
+                        )
+                    yield {
+                        "urlTitle": element.get("id", "") or element.get("artType", ""),
+                        "title": child_text("titulo"),
+                        "abstract": abstract[:2000],
+                        "pubDate": child_text("data"),
+                        "pubName": f"DO{child_text('secao')}" if child_text("secao") else "",
+                        "artCategory": element.get("artCategory", ""),
+                        "hierarchyStr": child_text("orgao"),
+                    }
+                    element.clear()
+                    if root is not None:
+                        root.clear()
+            except _XmlParseError:
+                logger.warning("[dou] Failed to parse XML: %s", path.name)
+
+    def _iter_json(self, json_files: list[Path]) -> Iterator[dict[str, str]]:
+        """Stream items from legacy JSON arrays without loading each file whole."""
+        decoder = json.JSONDecoder()
+        for path in json_files:
+            with path.open(encoding="utf-8") as source:
+                buffer = ""
+                eof = False
+                while not buffer.strip() and not eof:
+                    buffer = source.read(64 * 1024)
+                    eof = not buffer
+                buffer = buffer.lstrip()
+                if buffer.startswith("{"):
+                    match = re.search(r'"jsonArray"\s*:\s*\[', buffer)
+                    while match is None and not eof:
+                        more = source.read(64 * 1024)
+                        eof = not more
+                        buffer += more
+                        match = re.search(r'"jsonArray"\s*:\s*\[', buffer)
+                    if match is None:
+                        logger.warning("[dou] Unexpected JSON format in %s", path.name)
+                        continue
+                    buffer = buffer[match.end():]
+                elif buffer.startswith("["):
+                    buffer = buffer[1:]
+                else:
+                    logger.warning("[dou] Unexpected JSON format in %s", path.name)
+                    continue
+
+                while True:
+                    buffer = buffer.lstrip()
+                    if buffer.startswith(","):
+                        buffer = buffer[1:].lstrip()
+                    if buffer.startswith("]"):
+                        break
+                    try:
+                        item, end = decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        more = source.read(64 * 1024)
+                        eof = not more
+                        buffer += more
+                        if eof:
+                            raise
+                        continue
+                    if isinstance(item, dict):
+                        yield {
+                            "urlTitle": str(item.get("urlTitle", "")),
+                            "title": str(item.get("title", "")),
+                            "abstract": str(item.get("abstract", "")),
+                            "pubDate": str(item.get("pubDate", "")),
+                            "pubName": str(item.get("pubName", "")),
+                            "artCategory": str(item.get("artCategory", "")),
+                            "hierarchyStr": str(item.get("hierarchyStr", "")),
+                        }
+                    buffer = buffer[end:]
 
     def _extract_parquet(self, parquet_files: list[Path]) -> list[dict[str, str]]:
         """Extract acts from BigQuery parquet exports (basedosdados DOU)."""
